@@ -38,9 +38,33 @@ modul lain di namespace datar Velo. Semua fungsi publik berawalan `http_`.
 - **Nilai**: `Headers`, `Request`, `Response`
 - **Header**: `http_headers_new`, `http_header_add/set/get/has`, `http_header_name/value`, `http_headers_len`
 - **URL**: `http_path`, `http_query`, `http_query_get`, `http_url_decode`
-- **Server**: `http_listen`, `http_accept`, `http_read_request`, `http_send_response`, `http_close`
+- **Server dasar**: `http_listen`, `http_accept`, `http_read_request`, `http_send_response`, `http_close`
 - **Client**: `http_exchange`, `http_get`, `http_post`, `http_read_response`
 - **Text**: `http_request_text`, `http_response_text`, `http_response`, `http_response_type`
+
+## Server lengkap (`pkg:http/server`)
+
+Route table berbasis data (Velo tidak punya closure), static file yang aman,
+keep-alive, HEAD, 405 + `Allow`, dan run loop:
+
+```velo
+import "pkg:http/server" as srv
+
+var s = srv.srv_new(8080)
+srv.srv_text(s, "GET", "/health", "ok")
+srv.srv_json(s, "GET", "/info", "{\"name\":\"demo\"}")
+srv.srv_static(s, "/static/", "public")
+srv.srv_file(s, "GET", "/", "public/index.html")
+srv.srv_redirect(s, "/old", "/new")
+srv.srv_run(s)
+```
+
+- Jenis route: teks, JSON, file, direktori (static), redirect.
+- Path yang ada tetapi metodenya salah → `405` dengan `Allow`; path tak dikenal → `404`; request rusak → status dari codec.
+- `HEAD` didispatch seperti `GET` dan body-nya dibuang, `Content-Length` tetap ukuran sebenarnya.
+- Keep-alive sampai `Server.keepMax` request per koneksi (default 8; set `s.keepMax = 1` untuk mematikan).
+- `srv_dispatch(s, req)` murni tanpa socket, sehingga mudah diuji; `srv_run_once(s)` untuk satu koneksi.
+- `srv_log(req, resp)` menulis satu baris access log ke stderr.
 
 ## Batas v1 (jujur)
 

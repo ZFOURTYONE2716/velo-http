@@ -1,0 +1,77 @@
+// Server smoke: dispatch-level routing (no socket), then two loopback runs -
+// one plain GET through the client helper, one keep-alive pair over a raw
+// socket with two pipelined requests.
+import "../src/server.velo"
+import "std:task" as tk
+import "std:net" as net
+
+dfn mkreq(method: Str, target: Str) -> Request:
+    return Request(method, target, "HTTP/1.1", http_headers_new(), "", 0)
+
+// --- dispatch level: no sockets -----------------------------------------
+
+var s = srv_new_fd(0)
+srv_text(s, "GET", "/hello", "hello")
+srv_json(s, "GET", "/info", "{\"ok\":true}")
+srv_redirect(s, "/old", "/hello")
+write_file("srv_static_probe.txt", "AAA")
+srv_static(s, "/st/", ".")
+
+var r = srv_dispatch(s, mkreq("GET", "/hello"))
+println(str(r.status) + " " + r.body)
+r = srv_dispatch(s, mkreq("POST", "/hello"))
+println(str(r.status) + " allow=" + http_header_get(r.headers, "Allow"))
+r = srv_dispatch(s, mkreq("GET", "/missing"))
+println(str(r.status))
+r = srv_dispatch(s, mkreq("GET", "/old"))
+println(str(r.status) + " " + http_header_get(r.headers, "Location"))
+r = srv_dispatch(s, mkreq("GET", "/info"))
+println(str(r.status) + " " + r.body)
+r = srv_dispatch(s, mkreq("GET", "/st/srv_static_probe.txt"))
+println(str(r.status) + " " + r.body)
+r = srv_dispatch(s, mkreq("GET", "/st/../velo.toml"))
+println(str(r.status))
+remove_file("srv_static_probe.txt")
+var badReq = Request("", "", "", http_headers_new(), "", 400)
+println(str(srv_dispatch(s, badReq).status))
+
+// --- loopback: one request through the client helper --------------------
+
+dfn worker(arg: Ptr) -> Unit:
+    var fd = 0
+    unsafe:
+        fd = @load_u64(arg)
+    var srv = srv_new_fd(fd)
+    srv_text(srv, "GET", "/net", "net-ok")
+    srv_run_once(srv)
+    return
+
+struct TArg:
+    fd: Int
+
+var port1 = 18981
+var srv1 = srv_new(port1)
+var a1 = TArg(srv1.fd)
+var h1 = @alloc(8)
+unsafe:
+    h1 = tk.task_spawn(@addr(worker), @addr(a1), 8)
+var resp1 = http_get(port1, "/net")
+println(str(resp1.status) + " " + resp1.body)
+tk.task_join(h1)
+
+// --- loopback: keep-alive, two requests on one connection ----------------
+
+var port2 = 18982
+var srv2 = srv_new(port2)
+var a2 = TArg(srv2.fd)
+var h2 = @alloc(8)
+unsafe:
+    h2 = tk.task_spawn(@addr(worker), @addr(a2), 8)
+var fd = net.net_connect(port2)
+var two = "GET /net HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /net HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+net.net_write_all(fd, @str_ptr(two), len(two))
+var ka1 = http_read_response(fd)
+var ka2 = http_read_response(fd)
+net.net_close(fd)
+println(str(ka1.status) + " " + str(ka2.status) + " " + ka1.body + " " + ka2.body)
+tk.task_join(h2)
