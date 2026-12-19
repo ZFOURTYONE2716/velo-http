@@ -23,10 +23,45 @@
 // are unprefixed) must not produce a name clash. Alias the import anyway
 // for readability:  import "pkg:http" as h
 
+import "gzip.velo"
 import "std:net" as net
 
 const HTTP_MAX_HEAD = 65536
 const HTTP_MAX_BODY = 8388608
+
+// Limits bundles the bounds one connection is served with. They are
+// configurable, but never absent: an unbounded body would grow the arena
+// without limit on a hostile peer.
+struct Limits:
+    maxHead: Int
+    maxBody: Int
+    maxLine: Int
+    // 0 disables timeouts; otherwise a read must make progress within this
+    // many milliseconds of the last completed read.
+    timeoutMs: Int
+
+dfn http_limits_default() -> Limits:
+    return Limits(HTTP_MAX_HEAD, HTTP_MAX_BODY, 8192, 0)
+
+dfn http_now_ms() -> Int:
+    return @time_ns() / 1000000
+
+// http_wait_readable waits until fd is readable or ms elapse, in 50 ms
+// slices so the task scheduler keeps running while a connection is idle.
+dfn http_wait_readable(fd: Int, ms: Int) -> Bool:
+    var left = ms
+    while left > 0:
+        var step = left
+        if step > 50:
+            step = 50
+        var fds: [Int] = make_array(1, fd)
+        var rev: [Int] = make_array(1, 0)
+        if net.net_poll(fds, rev, step) > 0:
+            return true
+        left = left - step
+        if left > 0:
+            @task_yield()
+    return false
 
 // --- values ---
 
@@ -295,19 +330,47 @@ dfn http_query_get(target: Str, name: Str) -> Str:
 // http_read_byte reads one byte; -1 on EOF or error. The one-byte holder is
 // a writable Str payload (slice of a literal), the same pattern the LSP uses.
 dfn http_read_byte(fd: Int) -> Int:
-    var holder = slice("xy", 0, 1)
-    var n = 0
-    unsafe:
-        n = net.net_read(fd, @str_ptr(holder), 1)
-    if n <= 0:
-        return 0 - 1
-    unsafe:
-        return @load_u8(@str_ptr(holder))
+    return http_read_byte_to(fd, 0 - 1)
+
+// http_read_byte_to reads one byte; -1 on EOF, error, or deadline expiry.
+// deadline is absolute milliseconds, or -1 to block task-aware forever.
+// With a deadline the read polls in short slices and yields, so other tasks
+// keep running while this connection is idle.
+dfn http_read_byte_to(fd: Int, deadline: Int) -> Int:
+    if deadline < 0:
+        var holder = slice("xy", 0, 1)
+        var n = 0
+        unsafe:
+            n = net.net_read(fd, @str_ptr(holder), 1)
+        if n <= 0:
+            return 0 - 1
+        unsafe:
+            return @load_u8(@str_ptr(holder))
+    while true:
+        var wait = deadline - http_now_ms()
+        if wait <= 0:
+            return 0 - 1
+        if not http_wait_readable(fd, wait):
+            continue
+        var holder2 = slice("xy", 0, 1)
+        var n2 = 0
+        unsafe:
+            n2 = net.net_read_nb(fd, @str_ptr(holder2), 1)
+        if n2 == 0 - 2:
+            continue
+        if n2 <= 0:
+            return 0 - 1
+        unsafe:
+            return @load_u8(@str_ptr(holder2))
+    return 0 - 1
 
 dfn http_read_line(fd: Int, maxb: Int, bad: [Int]) -> Str:
+    return http_read_line_to(fd, maxb, bad, 0 - 1)
+
+dfn http_read_line_to(fd: Int, maxb: Int, bad: [Int], deadline: Int) -> Str:
     var b: [Int] = make_array(0, 0)
     while len(b) < maxb:
-        var c = http_read_byte(fd)
+        var c = http_read_byte_to(fd, deadline)
         if c < 0:
             // Nothing read at all is a clean EOF (the peer closed between
             // requests); a partial line is a truncated request.
@@ -326,16 +389,19 @@ dfn http_read_line(fd: Int, maxb: Int, bad: [Int]) -> Str:
 
 // http_read_head reads the request/status line and every header line up to
 // the blank line, returning the raw head (lines still CRLF-terminated).
-dfn http_read_head(fd: Int, bad: [Int]) -> Str:
+dfn http_read_head(fd: Int, lim: Limits, bad: [Int]) -> Str:
+    return http_read_head_to(fd, lim, bad, 0 - 1)
+
+dfn http_read_head_to(fd: Int, lim: Limits, bad: [Int], deadline: Int) -> Str:
     var raw = ""
     while true:
-        var line = http_read_line(fd, HTTP_MAX_HEAD, bad)
+        var line = http_read_line_to(fd, lim.maxLine, bad, deadline)
         if bad[0] != 0:
             return ""
         raw = raw + line + "\r\n"
         if len(line) == 0:
             return raw
-        if len(raw) > HTTP_MAX_HEAD:
+        if len(raw) > lim.maxHead:
             bad[0] = 431
             return ""
     return ""
@@ -343,13 +409,32 @@ dfn http_read_head(fd: Int, bad: [Int]) -> Str:
 // http_read_chunk reads up to want bytes into a [Int]; an empty result means
 // EOF or error.
 dfn http_read_chunk(fd: Int, want: Int) -> [Int]:
+    return http_read_chunk_to(fd, want, 0 - 1)
+
+dfn http_read_chunk_to(fd: Int, want: Int, deadline: Int) -> [Int]:
     var out: [Int] = make_array(0, 0)
     if want <= 0:
         return out
     var buf = @alloc(want)
     var got = 0
-    unsafe:
-        got = net.net_read(fd, buf, want)
+    if deadline < 0:
+        unsafe:
+            got = net.net_read(fd, buf, want)
+    else:
+        while got < want:
+            var wait = deadline - http_now_ms()
+            if wait <= 0:
+                break
+            if not http_wait_readable(fd, wait):
+                continue
+            var n = 0
+            unsafe:
+                n = net.net_read_nb(fd, @pfrombits(@pbits(buf) + got), want - got)
+            if n == 0 - 2:
+                continue
+            if n <= 0:
+                break
+            got = got + n
     if got <= 0:
         @free(buf)
         return out
@@ -363,12 +448,15 @@ dfn http_read_chunk(fd: Int, want: Int) -> [Int]:
     return out
 
 dfn http_read_n(fd: Int, n: Int) -> Str:
+    return http_read_n_to(fd, n, 0 - 1)
+
+dfn http_read_n_to(fd: Int, n: Int, deadline: Int) -> Str:
     var b: [Int] = make_array(0, 0)
     while len(b) < n:
         var want = n - len(b)
         if want > 65536:
             want = 65536
-        var chunk = http_read_chunk(fd, want)
+        var chunk = http_read_chunk_to(fd, want, deadline)
         if len(chunk) == 0:
             break
         var i = 0
@@ -377,72 +465,133 @@ dfn http_read_n(fd: Int, n: Int) -> Str:
             i = i + 1
     return str_from_bytes(b)
 
-dfn http_read_eof(fd: Int) -> Str:
-    var b: [Int] = make_array(0, 0)
-    while len(b) < HTTP_MAX_BODY:
-        var chunk = http_read_chunk(fd, 65536)
-        if len(chunk) == 0:
-            break
-        var i = 0
-        while i < len(chunk):
-            push(b, chunk[i])
-            i = i + 1
-    return str_from_bytes(b)
+dfn http_read_str(fd: Int, want: Int) -> Str:
+    return str_from_bytes(http_read_chunk(fd, want))
 
-// http_read_chunked decodes Transfer-Encoding: chunked (extensions are
-// ignored, trailers are consumed).
-dfn http_read_chunked(fd: Int, bad: [Int]) -> Str:
-    var out: [Int] = make_array(0, 0)
-    while true:
-        var line = http_read_line(fd, 1024, bad)
-        if bad[0] != 0:
-            return ""
-        var semi = http_find(line, 59, 0)
-        var hex = line
-        if semi >= 0:
-            hex = slice(line, 0, semi)
-        var n = http_parse_hex(hex)
-        if n < 0:
-            bad[0] = 400
-            return ""
-        if n == 0:
-            while true:
-                var tl = http_read_line(fd, 8192, bad)
-                if bad[0] != 0:
-                    return ""
-                if len(tl) == 0:
-                    break
-            return str_from_bytes(out)
-        if len(out) + n > HTTP_MAX_BODY:
-            bad[0] = 413
-            return ""
-        var chunk = http_read_n(fd, n)
-        if len(chunk) != n:
-            bad[0] = 400
-            return ""
-        var ci = 0
-        while ci < n:
-            push(out, chunk[ci])
-            ci = ci + 1
-        http_read_line(fd, 8, bad)
-        if bad[0] != 0:
-            return ""
-    return ""
+dfn http_read_str_to(fd: Int, want: Int, deadline: Int) -> Str:
+    return str_from_bytes(http_read_chunk_to(fd, want, deadline))
 
-// --- parsing ---
+// --- streaming body ---
+//
+// Body state lives in st (an array) because a struct's scalar fields do not
+// survive a by-value copy: st = [mode, length-left, chunk-left].
+const BODY_NONE = 0
+const BODY_LEN = 1
+const BODY_CHUNK = 2
+const BODY_EOF = 3
 
-dfn http_read_body(fd: Int, h: Headers, bad: [Int]) -> Str:
+struct Body:
+    fd: Int
+    st: [Int]
+
+// http_body_new reads the framing the headers announce.
+dfn http_body_new(fd: Int, h: Headers) -> Body:
+    return http_body_new_lim(fd, h, http_limits_default())
+
+dfn http_body_new_lim(fd: Int, h: Headers, lim: Limits) -> Body:
     var te = http_lower(http_header_get(h, "Transfer-Encoding"))
     if http_contains(te, "chunked"):
-        return http_read_chunked(fd, bad)
+        return Body(fd, [BODY_CHUNK, 0, 0, lim.timeoutMs])
     var cl = http_header_get(h, "Content-Length")
     if len(cl) > 0:
         var n = http_parse_dec(cl)
-        if n < 0 or n > HTTP_MAX_BODY:
+        if n >= 0:
+            return Body(fd, [BODY_LEN, n, 0, lim.timeoutMs])
+    return Body(fd, [BODY_NONE, 0, 0, lim.timeoutMs])
+
+// http_body_new_eof is the response form: no length information means the
+// body runs to connection close (HTTP/1.0 style).
+dfn http_body_new_eof(fd: Int, h: Headers) -> Body:
+    var b = http_body_new(fd, h)
+    if b.st[0] == BODY_NONE:
+        b.st[0] = BODY_EOF
+    return b
+
+// http_body_read returns up to max bytes of the body; empty means finished.
+dfn http_body_read(b: Body, max: Int) -> Str:
+    if max <= 0 or b.st[0] == BODY_NONE:
+        return ""
+    // A fresh deadline per call: the timeout bounds inactivity, not the
+    // total transfer time of a large body.
+    var dl = 0 - 1
+    if b.st[3] > 0:
+        dl = http_now_ms() + b.st[3]
+    if b.st[0] == BODY_LEN:
+        if b.st[1] <= 0:
+            return ""
+        var want = max
+        if b.st[1] < want:
+            want = b.st[1]
+        var s = http_read_n_to(b.fd, want, dl)
+        b.st[1] = b.st[1] - len(s)
+        return s
+    if b.st[0] == BODY_EOF:
+        return http_read_str_to(b.fd, max, dl)
+    var out: [Int] = make_array(0, 0)
+    while len(out) < max:
+        if b.st[2] == 0:
+            var bad = make_array(1, 0)
+            var line = http_read_line_to(b.fd, 1024, bad, dl)
+            if bad[0] != 0:
+                b.st[0] = BODY_NONE
+                return str_from_bytes(out)
+            var semi = http_find(line, 59, 0)
+            var hex = line
+            if semi >= 0:
+                hex = slice(line, 0, semi)
+            var n = http_parse_hex(hex)
+            if n < 0:
+                b.st[0] = BODY_NONE
+                return str_from_bytes(out)
+            if n == 0:
+                var bad2 = make_array(1, 0)
+                while true:
+                    var tl = http_read_line_to(b.fd, 8192, bad2, dl)
+                    if bad2[0] != 0 or len(tl) == 0:
+                        break
+                b.st[0] = BODY_NONE
+                return str_from_bytes(out)
+            b.st[2] = n
+        var want2 = max - len(out)
+        if b.st[2] < want2:
+            want2 = b.st[2]
+        var s2 = http_read_n_to(b.fd, want2, dl)
+        if len(s2) == 0:
+            b.st[0] = BODY_NONE
+            return str_from_bytes(out)
+        var i = 0
+        while i < len(s2):
+            push(out, s2[i])
+            i = i + 1
+        b.st[2] = b.st[2] - len(s2)
+        if b.st[2] == 0:
+            var bad3 = make_array(1, 0)
+            http_read_line_to(b.fd, 8, bad3, dl)
+    return str_from_bytes(out)
+
+dfn http_body_done(b: Body) -> Bool:
+    if b.st[0] == BODY_NONE:
+        return true
+    if b.st[0] == BODY_LEN:
+        return b.st[1] <= 0
+    return false
+
+// http_read_body_all drains a body under lim.maxBody.
+dfn http_read_body_all(fd: Int, h: Headers, lim: Limits, bad: [Int]) -> Str:
+    var b = http_body_new_lim(fd, h, lim)
+    var out: [Int] = make_array(0, 0)
+    while true:
+        var s = http_body_read(b, 65536)
+        if len(s) == 0:
+            break
+        var i = 0
+        while i < len(s):
+            push(out, s[i])
+            i = i + 1
+        if len(out) > lim.maxBody:
             bad[0] = 413
             return ""
-        return http_read_n(fd, n)
-    return ""
+    return str_from_bytes(out)
 
 // http_parse_headers fills h from lines[1..] (stops at the blank line).
 // Returns false on a malformed header line.
@@ -460,9 +609,17 @@ dfn http_parse_headers(lines: [Str], h: Headers) -> Bool:
     return true
 
 dfn http_read_request(fd: Int) -> Request:
+    return http_read_request_lim(fd, http_limits_default())
+
+// http_read_request_head parses the request line and headers and leaves the
+// body unread in the socket, for callers that stream it with http_body_new.
+dfn http_read_request_head(fd: Int, lim: Limits) -> Request:
     var req = Request("", "", "", http_headers_new(), "", 0)
     var bad = make_array(1, 0)
-    var head = http_read_head(fd, bad)
+    var deadline = 0 - 1
+    if lim.timeoutMs > 0:
+        deadline = http_now_ms() + lim.timeoutMs
+    var head = http_read_head_to(fd, lim, bad, deadline)
     if bad[0] != 0:
         req.bad = bad[0]
         return req
@@ -487,15 +644,28 @@ dfn http_read_request(fd: Int) -> Request:
     if not http_parse_headers(lines, req.headers):
         req.bad = 400
         return req
-    req.body = http_read_body(fd, req.headers, bad)
+    return req
+
+dfn http_read_request_lim(fd: Int, lim: Limits) -> Request:
+    var req = http_read_request_head(fd, lim)
+    if req.bad != 0:
+        return req
+    var bad = make_array(1, 0)
+    req.body = http_read_body_all(fd, req.headers, lim, bad)
     if bad[0] != 0:
         req.bad = bad[0]
     return req
 
 dfn http_read_response(fd: Int) -> Response:
+    return http_read_response_lim(fd, http_limits_default())
+
+dfn http_read_response_lim(fd: Int, lim: Limits) -> Response:
     var resp = Response(0, "", http_headers_new(), "")
     var bad = make_array(1, 0)
-    var head = http_read_head(fd, bad)
+    var deadline = 0 - 1
+    if lim.timeoutMs > 0:
+        deadline = http_now_ms() + lim.timeoutMs
+    var head = http_read_head_to(fd, lim, bad, deadline)
     if bad[0] != 0:
         return resp
     var lines = http_split_lines(head)
@@ -519,17 +689,9 @@ dfn http_read_response(fd: Int) -> Response:
     if not http_parse_headers(lines, resp.headers):
         resp.status = 0
         return resp
-    var te = http_lower(http_header_get(resp.headers, "Transfer-Encoding"))
-    if http_contains(te, "chunked"):
-        resp.body = http_read_chunked(fd, bad)
-    else:
-        var cl = http_header_get(resp.headers, "Content-Length")
-        if len(cl) > 0:
-            var n = http_parse_dec(cl)
-            if n >= 0 and n <= HTTP_MAX_BODY:
-                resp.body = http_read_n(fd, n)
-        else:
-            resp.body = http_read_eof(fd)
+    resp.body = http_read_body_all(fd, resp.headers, lim, bad)
+    if bad[0] != 0:
+        resp.status = 0
     return resp
 
 // --- writing ---
@@ -541,6 +703,8 @@ dfn http_reason(status: Int) -> Str:
         return "Created"
     if status == 204:
         return "No Content"
+    if status == 206:
+        return "Partial Content"
     if status == 301:
         return "Moved Permanently"
     if status == 302:
@@ -579,7 +743,36 @@ dfn http_response_text(r: Response) -> Str:
         out = out + "Content-Length: " + str(len(r.body)) + "\r\n"
     if not http_header_has(r.headers, "Connection"):
         out = out + "Connection: close\r\n"
+    var chunked = http_contains(http_lower(http_header_get(r.headers, "Transfer-Encoding")), "chunked")
+    if chunked:
+        return out + "\r\n" + http_chunk_encode(r.body) + "0\r\n\r\n"
     return out + "\r\n" + r.body
+
+// http_chunk_encode wraps one payload as a chunk ("" stays empty).
+dfn http_chunk_encode(s: Str) -> Str:
+    if len(s) == 0:
+        return ""
+    return http_hex_of(len(s)) + "\r\n" + s + "\r\n"
+
+// http_send_chunk writes one chunk of a streamed response; end with
+// http_send_chunk_end. The response head must announce
+// Transfer-Encoding: chunked and be written first (http_send_head).
+dfn http_send_chunk(fd: Int, s: Str) -> Int:
+    var t = http_chunk_encode(s)
+    return net.net_write_all(fd, @str_ptr(t), len(t))
+
+dfn http_send_chunk_end(fd: Int) -> Int:
+    var t = "0\r\n\r\n"
+    return net.net_write_all(fd, @str_ptr(t), len(t))
+
+// http_send_head writes a response head without a body (for streaming).
+dfn http_send_head(fd: Int, r: Response) -> Int:
+    var text = http_response_text(r)
+    var head = text
+    var at = http_find_sub(text, "\r\n\r\n", 0)
+    if at >= 0:
+        head = slice(text, 0, at + 4)
+    return net.net_write_all(fd, @str_ptr(head), len(head))
 
 dfn http_request_text(r: Request) -> Str:
     var out = r.method + " " + r.target + " " + r.version + "\r\n"
@@ -639,3 +832,344 @@ dfn http_post(port: Int, target: Str, body: Str) -> Response:
     http_header_add(h, "Host", "127.0.0.1")
     http_header_add(h, "Content-Type", "text/plain")
     return http_exchange(port, Request("POST", target, "HTTP/1.1", h, body, 0))
+
+// --- MIME by extension ---
+
+dfn http_mime_of(path: Str) -> Str:
+    var dot = 0 - 1
+    var i = 0
+    while i < len(path):
+        if path[i] == 46:
+            dot = i
+        i = i + 1
+    var ext = ""
+    if dot >= 0:
+        ext = http_lower(slice(path, dot + 1, len(path)))
+    if ext == "html" or ext == "htm":
+        return "text/html; charset=utf-8"
+    if ext == "css":
+        return "text/css; charset=utf-8"
+    if ext == "js":
+        return "text/javascript; charset=utf-8"
+    if ext == "json":
+        return "application/json"
+    if ext == "txt" or ext == "md" or ext == "velo":
+        return "text/plain; charset=utf-8"
+    if ext == "png":
+        return "image/png"
+    if ext == "jpg" or ext == "jpeg":
+        return "image/jpeg"
+    if ext == "gif":
+        return "image/gif"
+    if ext == "svg":
+        return "image/svg+xml"
+    if ext == "ico":
+        return "image/x-icon"
+    if ext == "pdf":
+        return "application/pdf"
+    if ext == "wasm":
+        return "application/wasm"
+    return "application/octet-stream"
+
+// --- conditional requests, ranges, dates ---
+
+dfn http_fnv1a32(s: Str) -> Int:
+    var h = 2166136261
+    var i = 0
+    while i < len(s):
+        h = ((h ^ s[i]) * 16777619) & 4294967295
+        i = i + 1
+    return h
+
+// http_etag is a content ETag: cheap, stable for identical bytes, and it needs
+// no file metadata (the language exposes no stat).
+dfn http_etag(s: Str) -> Str:
+    return "\"" + http_hex_of(http_fnv1a32(s)) + "\""
+
+dfn http_two_digits(n: Int) -> Str:
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+// http_date formats epoch milliseconds as an RFC 1123 HTTP date
+// ("Sun, 20 Dec 2026 02:00:00 GMT"). The day-to-civil conversion is Howard
+// Hinnant's algorithm.
+dfn http_date(ms: Int) -> Str:
+    var days = ms / 86400000
+    var rem = ms % 86400000
+    if rem < 0:
+        rem = rem + 86400000
+        days = days - 1
+    var hh = rem / 3600000
+    var mi = (rem / 60000) % 60
+    var ss = (rem / 1000) % 60
+    var wd = (days + 4) % 7
+    if wd < 0:
+        wd = wd + 7
+    var z = days + 719468
+    var era = z / 146097
+    if z < 0:
+        era = (z - 146096) / 146097
+    var doe = z - era * 146097
+    var yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    var doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    var mp = (5 * doy + 2) / 153
+    var d = doy - (153 * mp + 2) / 5 + 1
+    var mo = mp + 3
+    if mp >= 10:
+        mo = mp - 9
+    if mo <= 2:
+        y = y + 1
+    var wdays: [Str] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    var months: [Str] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    return wdays[wd] + ", " + http_two_digits(d) + " " + months[mo - 1] + " " + str(y) + " " + http_two_digits(hh) + ":" + http_two_digits(mi) + ":" + http_two_digits(ss) + " GMT"
+
+dfn http_date_now() -> Str:
+    return http_date(@wall_ns() / 1000000)
+
+// http_serve_bytes answers with ETag/If-None-Match and single-range support.
+// The whole body is already in memory, so the range is a slice.
+dfn http_serve_bytes(req: Request, body: Str, ctype: Str) -> Response:
+    var et = http_etag(body)
+    var h = http_headers_new()
+    http_header_add(h, "Content-Type", ctype)
+    http_header_add(h, "ETag", et)
+    http_header_add(h, "Accept-Ranges", "bytes")
+    if http_header_get(req.headers, "If-None-Match") == et:
+        return Response(304, http_reason(304), h, "")
+    var total = len(body)
+    var start = 0
+    var end = total - 1
+    var partial = 0
+    var range = http_header_get(req.headers, "Range")
+    if http_starts_with(range, "bytes="):
+        var spec = slice(range, 6, len(range))
+        var dash = http_find(spec, 45, 0)
+        if dash >= 0:
+            var a = slice(spec, 0, dash)
+            var b = slice(spec, dash + 1, len(spec))
+            if len(a) > 0:
+                start = http_parse_dec(a)
+            if len(b) > 0:
+                end = http_parse_dec(b)
+            if start < 0:
+                start = 0
+            if end >= total:
+                end = total - 1
+            if start <= end and start < total:
+                partial = 1
+    if partial == 1:
+        http_header_add(h, "Content-Range", "bytes " + str(start) + "-" + str(end) + "/" + str(total))
+        return Response(206, http_reason(206), h, slice(body, start, end + 1))
+    return Response(200, http_reason(200), h, body)
+
+dfn http_serve_file(req: Request, path: Str) -> Response:
+    if not file_exists(path):
+        return http_response(404, "not found")
+    return http_serve_bytes(req, read_file(path), http_mime_of(path))
+
+// --- form parameters (application/x-www-form-urlencoded) ---
+
+struct Params:
+    names: [Str]
+    values: [Str]
+
+dfn http_params_new() -> Params:
+    return Params(make_array(0, ""), make_array(0, ""))
+
+dfn http_params_add(p: Params, name: Str, value: Str) -> Unit:
+    push(p.names, name)
+    push(p.values, value)
+    return
+
+// http_param_get is case-sensitive (unlike header names) and returns the
+// first value for the name.
+dfn http_param_get(p: Params, name: Str) -> Str:
+    var i = 0
+    while i < len(p.names):
+        if p.names[i] == name:
+            return p.values[i]
+        i = i + 1
+    return ""
+
+dfn http_params_parse(s: Str) -> Params:
+    var p = http_params_new()
+    var start = 0
+    var i = 0
+    while i <= len(s):
+        if i == len(s) or s[i] == 38:
+            var pair = slice(s, start, i)
+            var eq = http_find(pair, 61, 0)
+            if eq >= 0:
+                http_params_add(p, http_url_decode(slice(pair, 0, eq)), http_url_decode(slice(pair, eq + 1, len(pair))))
+            else:
+                if len(pair) > 0:
+                    http_params_add(p, http_url_decode(pair), "")
+            start = i + 1
+        i = i + 1
+    return p
+
+dfn http_params_encode(p: Params) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(p.names):
+        if i > 0:
+            out = out + "&"
+        out = out + http_url_encode(p.names[i]) + "=" + http_url_encode(p.values[i])
+        i = i + 1
+    return out
+
+// http_url_encode escapes everything outside the unreserved set; a space
+// becomes '+' (form encoding).
+dfn http_url_encode(s: Str) -> Str:
+    var hex = "0123456789ABCDEF"
+    var out = ""
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        var keep = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95 or c == 126
+        if keep:
+            out = out + slice(s, i, i + 1)
+        else:
+            if c == 32:
+                out = out + "+"
+            else:
+                out = out + "%" + slice(hex, c / 16, c / 16 + 1) + slice(hex, c % 16, c % 16 + 1)
+        i = i + 1
+    return out
+
+// --- cookies ---
+
+dfn http_cookie_get(req: Request, name: Str) -> Str:
+    var raw = http_header_get(req.headers, "Cookie")
+    var start = 0
+    var i = 0
+    while i <= len(raw):
+        if i == len(raw) or raw[i] == 59:
+            var pair = http_trim(slice(raw, start, i))
+            var eq = http_find(pair, 61, 0)
+            if eq > 0:
+                if slice(pair, 0, eq) == name:
+                    return slice(pair, eq + 1, len(pair))
+            start = i + 1
+        i = i + 1
+    return ""
+
+// http_cookie_add appends one Set-Cookie header; attrs is the raw attribute
+// list (e.g. "Path=/; HttpOnly; Max-Age=3600").
+dfn http_cookie_add(resp: Response, name: Str, value: Str, attrs: Str) -> Unit:
+    var v = name + "=" + value
+    if len(attrs) > 0:
+        v = v + "; " + attrs
+    http_header_add(resp.headers, "Set-Cookie", v)
+    return
+
+// --- multipart/form-data ---
+
+struct Part:
+    name: Str
+    filename: Str
+    value: Str
+
+dfn http_part_empty() -> Part:
+    return Part("", "", "")
+
+dfn http_multipart_boundary(ctype: Str) -> Str:
+    var at = http_find_sub(http_lower(ctype), "boundary=", 0)
+    if at < 0:
+        return ""
+    var v = slice(ctype, at + 9, len(ctype))
+    var semi = http_find(v, 59, 0)
+    if semi >= 0:
+        v = slice(v, 0, semi)
+    v = http_trim(v)
+    if len(v) >= 2 and v[0] == 34 and v[len(v) - 1] == 34:
+        v = slice(v, 1, len(v) - 1)
+    return v
+
+// http_cd_param reads one parameter of a Content-Disposition value.
+dfn http_cd_param(cd: Str, key: Str) -> Str:
+    var start = 0
+    var i = 0
+    while i <= len(cd):
+        if i == len(cd) or cd[i] == 59:
+            var seg = http_trim(slice(cd, start, i))
+            var eq = http_find(seg, 61, 0)
+            if eq > 0:
+                if http_eq_ci(slice(seg, 0, eq), key):
+                    var v = http_trim(slice(seg, eq + 1, len(seg)))
+                    if len(v) >= 2 and v[0] == 34 and v[len(v) - 1] == 34:
+                        v = slice(v, 1, len(v) - 1)
+                    return v
+            start = i + 1
+        i = i + 1
+    return ""
+
+// http_multipart_parse splits a multipart body into named parts.
+dfn http_multipart_parse(ctype: Str, body: Str) -> [Part]:
+    var out: [Part] = make_array(0, http_part_empty())
+    var b = http_multipart_boundary(ctype)
+    if b == "":
+        return out
+    var delim = "--" + b
+    var pos = http_find_sub(body, delim, 0)
+    if pos < 0:
+        return out
+    pos = pos + len(delim)
+    while true:
+        if pos + 2 <= len(body) and slice(body, pos, pos + 2) == "--":
+            break
+        if pos + 2 <= len(body) and slice(body, pos, pos + 2) == "\r\n":
+            pos = pos + 2
+        var hEnd = http_find_sub(body, "\r\n\r\n", pos)
+        if hEnd < 0:
+            break
+        var head = slice(body, pos, hEnd)
+        var next = http_find_sub(body, "\r\n" + delim, hEnd + 4)
+        if next < 0:
+            break
+        var value = slice(body, hEnd + 4, next)
+        var cd = http_header_of_head(head, "Content-Disposition")
+        push(out, Part(http_cd_param(cd, "name"), http_cd_param(cd, "filename"), value))
+        pos = next + 2 + len(delim)
+    return out
+
+// http_header_of_head finds one header value in a raw header block.
+dfn http_header_of_head(head: Str, name: Str) -> Str:
+    var lines = http_split_lines(head + "\r\n")
+    var i = 0
+    while i < len(lines):
+        var ln = lines[i]
+        var c = http_find(ln, 58, 0)
+        if c > 0 and http_eq_ci(slice(ln, 0, c), name):
+            return http_trim(slice(ln, c + 1, len(ln)))
+        i = i + 1
+    return ""
+
+dfn http_part_get(parts: [Part], name: Str) -> Str:
+    var i = 0
+    while i < len(parts):
+        if parts[i].name == name:
+            return parts[i].value
+        i = i + 1
+    return ""
+
+dfn http_multipart_build(parts: [Part], boundary: Str) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(parts):
+        out = out + "--" + boundary + "\r\n"
+        out = out + "Content-Disposition: form-data; name=\"" + parts[i].name + "\""
+        if len(parts[i].filename) > 0:
+            out = out + "; filename=\"" + parts[i].filename + "\""
+        out = out + "\r\n\r\n" + parts[i].value + "\r\n"
+        i = i + 1
+    return out + "--" + boundary + "--\r\n"
+
+// http_decode_body applies Content-Encoding (gzip for now) to a body.
+dfn http_decode_body(h: Headers, body: Str) -> Str:
+    var ce = http_lower(http_header_get(h, "Content-Encoding"))
+    if http_contains(ce, "gzip"):
+        return gzip_decode(body)
+    return body

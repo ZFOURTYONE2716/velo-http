@@ -1,0 +1,95 @@
+// Body smoke: configurable limits (413), streaming reads in small pieces,
+// and a chunked response decoded by the client.
+import "../src/http.velo"
+import "std:task" as tk
+import "std:net" as net
+
+struct TArg:
+    fd: Int
+
+// worker serves three connections: a chunked response, a streamed chunked
+// request, and an oversized body that must be rejected by Limits.maxBody.
+dfn worker(arg: Ptr) -> Unit:
+    var fd = 0
+    unsafe:
+        fd = @load_u64(arg)
+    var lim = Limits(4096, 8, 4096, 400)
+    var i = 0
+    while i < 4:
+        var conn = http_accept(fd)
+        var req = http_read_request_head(conn, lim)
+        if req.bad == 0 - 1:
+            // idle timeout: the peer sent nothing; just close
+            http_close(conn)
+        else:
+            if req.bad != 0:
+                http_send_response(conn, http_response(req.bad, ""))
+            else:
+                if req.target == "/chunked-resp":
+                    var h = http_headers_new()
+                    http_header_add(h, "Transfer-Encoding", "chunked")
+                    http_send_response(conn, Response(200, "OK", h, "hello chunk"))
+                else:
+                    if req.target == "/stream-req":
+                        var b = http_body_new(conn, req.headers)
+                        var got = ""
+                        while true:
+                            var part = http_body_read(b, 3)
+                            if len(part) == 0:
+                                break
+                            got = got + part
+                        http_send_response(conn, http_response(200, got))
+                    else:
+                        var bad = make_array(1, 0)
+                        var body = http_read_body_all(conn, req.headers, lim, bad)
+                        if bad[0] != 0:
+                            http_send_response(conn, http_response(bad[0], ""))
+                        else:
+                            http_send_response(conn, http_response(200, body))
+            http_close(conn)
+        i = i + 1
+    http_close(fd)
+    return
+
+var port = 18991
+var srv = http_listen(port)
+var a = TArg(srv)
+var h = @alloc(8)
+unsafe:
+    h = tk.task_spawn(@addr(worker), @addr(a), 8)
+
+// 1. chunked response: the client decoder must reassemble the body
+var r1 = http_get(port, "/chunked-resp")
+println(str(r1.status) + " [" + r1.body + "]")
+
+// 2. streamed request body: chunked request read 3 bytes at a time
+var hd = http_headers_new()
+http_header_add(hd, "Transfer-Encoding", "chunked")
+var r2 = http_exchange(port, Request("POST", "/stream-req", "HTTP/1.1", hd, "abcdefghij", 0))
+println(str(r2.status) + " [" + r2.body + "]")
+
+// 3. Limits.maxBody = 8: a 100-byte body must be rejected with 413
+var fd = net.net_connect(port)
+var big = "POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"
+var i = 0
+while i < 100:
+    big = big + "x"
+    i = i + 1
+net.net_write_all(fd, @str_ptr(big), len(big))
+var r3 = http_read_response(fd)
+net.net_close(fd)
+println(str(r3.status))
+
+// 4. idle timeout: connect and say nothing; the server must give up after
+// lim.timeoutMs (400) and close, so this read sees EOF quickly.
+var idle = net.net_connect(port)
+var t0 = @time_ns()
+var one = "x"
+var got = 0
+unsafe:
+    got = net.net_read(idle, @str_ptr(one), 1)
+var dt = (@time_ns() - t0) / 1000000
+net.net_close(idle)
+println("timeout eof " + str(got) + " fast " + str(dt < 5000))
+
+tk.task_join(h)

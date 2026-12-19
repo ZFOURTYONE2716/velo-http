@@ -71,13 +71,34 @@ srv.srv_run(s)
   `srv_run_once(s)` serves one connection.
 - `srv_log(req, resp)` writes one access-log line to stderr.
 
+## Limits, streaming, and helpers
+
+- **`Limits`**: `maxHead`, `maxBody`, `maxLine`, `timeoutMs` (0 disables).
+  `http_read_request_lim` / `http_read_response_lim` take one;
+  `Server.lim` defaults to 64 KiB / 8 MiB / 8192 / 5000 ms. Timeouts poll in
+  short slices and yield, so other tasks keep running.
+- **Streaming bodies**: `http_read_request_head` parses the head and leaves the
+  body in the socket; `http_body_new(fd, headers)` + `http_body_read(b, max)` +
+  `http_body_done(b)` stream it without holding the whole body in memory.
+- **Chunked responses**: set `Transfer-Encoding: chunked`, then
+  `http_send_head`, `http_send_chunk`, `http_send_chunk_end`.
+- **Forms and multipart**: `http_params_parse/encode/get`,
+  `http_multipart_parse/build`, `http_part_get`.
+- **Cookies**: `http_cookie_get(req, name)`, `http_cookie_add(resp, name, value, attrs)`.
+- **Conditional/range/date**: `http_serve_bytes/file` answer `If-None-Match`
+  (304) and `Range` (206), `http_etag`, `http_date`, `http_date_now`.
+- **Compression**: `gzip_decode` (RFC 1952 + inflate, CRC and size verified),
+  `http_decode_body(headers, body)`.
+
 ## v1 limits (honest)
 
-- HTTP/1.1, one request per connection by default (`Connection: close`),
-  no pipelining beyond the keep-alive loop.
-- No TLS, compression, multipart, WebSocket, or HTTP/2.
+- HTTP/1.1 only; keep-alive is bounded by `Server.keepMax` (no HTTP/2, no
+  WebSocket, no pipelining concurrency on one connection).
+- No TLS.
+- No compression on the wire by default (gzip decoding exists; encoding does
+  not yet).
 - The client is loopback-only because `std:net` has no hostname resolution
   or destination address parameter yet.
-- Headers are capped at 64 KiB and bodies at 8 MiB (`HTTP_MAX_HEAD` /
-  `HTTP_MAX_BODY`).
-- Bodies come from `Content-Length` and `Transfer-Encoding: chunked`.
+- Heads are capped at 64 KiB and bodies at 8 MiB by default - configurable,
+  and streaming avoids the body cap when you use the `Body` reader.
+- Bodies are framed by `Content-Length` or `Transfer-Encoding: chunked`.

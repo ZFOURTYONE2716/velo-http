@@ -44,16 +44,19 @@ struct Server:
     fd: Int
     routes: [Route]
     keepMax: Int
+    // Per-connection bounds and idle timeout (5000 ms by default; set
+    // s.lim.timeoutMs = 0 to disable).
+    lim: Limits
 
 dfn srv_empty_route() -> Route:
     return Route("", "", 0, "")
 
 dfn srv_new(port: Int) -> Server:
-    return Server(http_listen(port), make_array(0, srv_empty_route()), 8)
+    return Server(http_listen(port), make_array(0, srv_empty_route()), 8, Limits(HTTP_MAX_HEAD, HTTP_MAX_BODY, 8192, 5000))
 
 // srv_new_fd wraps an already-listening descriptor (or 0 for dispatch tests).
 dfn srv_new_fd(fd: Int) -> Server:
-    return Server(fd, make_array(0, srv_empty_route()), 8)
+    return Server(fd, make_array(0, srv_empty_route()), 8, Limits(HTTP_MAX_HEAD, HTTP_MAX_BODY, 8192, 5000))
 
 dfn srv_route(s: Server, method: Str, path: Str, kind: Int, target: Str) -> Unit:
     push(s.routes, Route(method, path, kind, target))
@@ -75,54 +78,16 @@ dfn srv_static(s: Server, prefix: Str, dir: Str) -> Unit:
 dfn srv_redirect(s: Server, path: Str, location: Str) -> Unit:
     srv_route(s, "GET", path, SRV_REDIRECT, location)
 
-dfn srv_mime_of(path: Str) -> Str:
-    var dot = 0 - 1
-    var i = 0
-    while i < len(path):
-        if path[i] == 46:
-            dot = i
-        i = i + 1
-    var ext = ""
-    if dot >= 0:
-        ext = http_lower(slice(path, dot + 1, len(path)))
-    if ext == "html" or ext == "htm":
-        return "text/html; charset=utf-8"
-    if ext == "css":
-        return "text/css; charset=utf-8"
-    if ext == "js":
-        return "text/javascript; charset=utf-8"
-    if ext == "json":
-        return "application/json"
-    if ext == "txt" or ext == "md" or ext == "velo":
-        return "text/plain; charset=utf-8"
-    if ext == "png":
-        return "image/png"
-    if ext == "jpg" or ext == "jpeg":
-        return "image/jpeg"
-    if ext == "gif":
-        return "image/gif"
-    if ext == "svg":
-        return "image/svg+xml"
-    if ext == "ico":
-        return "image/x-icon"
-    if ext == "pdf":
-        return "application/pdf"
-    if ext == "wasm":
-        return "application/wasm"
-    if ext == "bin":
-        return "application/octet-stream"
-    return "application/octet-stream"
-
 dfn srv_resp(status: Int, ctype: Str, body: Str) -> Response:
     var h = http_headers_new()
     if len(ctype) > 0:
         http_header_add(h, "Content-Type", ctype)
     return Response(status, http_reason(status), h, body)
 
-dfn srv_file_response(path: Str) -> Response:
-    if not file_exists(path):
-        return http_response(404, "not found")
-    return srv_resp(200, srv_mime_of(path), read_file(path))
+// File routes go through the codec's conditional/range support, so static
+// files get ETag, 304 and 206 for free.
+dfn srv_file_response(req: Request, path: Str) -> Response:
+    return http_serve_file(req, path)
 
 dfn srv_join(root: Str, rel: Str) -> Str:
     if len(root) == 0:
@@ -158,13 +123,13 @@ dfn srv_safe_rel(rel: Str) -> Bool:
         i = i + 1
     return true
 
-dfn srv_dir_response(root: Str, prefix: Str, path: Str) -> Response:
+dfn srv_dir_response(req: Request, root: Str, prefix: Str, path: Str) -> Response:
     var rel = srv_rel(prefix, path)
     if not srv_safe_rel(rel):
         return http_response(400, "bad path")
     if len(rel) == 0:
         rel = "index.html"
-    return srv_file_response(srv_join(root, rel))
+    return srv_file_response(req, srv_join(root, rel))
 
 dfn srv_prefix_ok(prefix: Str, path: Str) -> Bool:
     if len(path) < len(prefix):
@@ -208,9 +173,9 @@ dfn srv_dispatch(s: Server, req: Request) -> Response:
                 if r.kind == SRV_JSON:
                     return srv_resp(200, "application/json", r.target)
                 if r.kind == SRV_FILE:
-                    return srv_file_response(r.target)
+                    return srv_file_response(req, r.target)
                 if r.kind == SRV_DIR:
-                    return srv_dir_response(r.target, r.path, path)
+                    return srv_dir_response(req, r.target, r.path, path)
                 if r.kind == SRV_REDIRECT:
                     var rh = http_headers_new()
                     http_header_add(rh, "Location", r.target)
@@ -239,7 +204,7 @@ dfn srv_serve_conn(s: Server, conn: Int) -> Int:
     var served = 0
     var open = 1
     while open == 1 and served < s.keepMax:
-        var req = http_read_request(conn)
+        var req = http_read_request_lim(conn, s.lim)
         if req.bad == 0 - 1:
             open = 0
         else:
