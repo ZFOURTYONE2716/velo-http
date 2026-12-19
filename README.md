@@ -2,10 +2,10 @@
 
 HTTP/1.1 subset in pure Velocode, over `std:net`. No external dependency.
 
-## Pakai
+## Usage
 
 ```toml
-# velo.toml proyek Anda
+# your project's velo.toml
 [dependencies]
 http = { path = "../http" }
 ```
@@ -21,31 +21,32 @@ while true:
     if req.bad != 0:
         h.http_send_response(conn, h.http_response(req.bad, ""))
     else:
-        h.http_send_response(conn, h.http_response(200, "halo " + req.method))
+        h.http_send_response(conn, h.http_response(200, "hello " + req.method))
     h.http_close(conn)
 
 // client (loopback)
-var r = h.http_get(8080, "/halo?nama=velo")
+var r = h.http_get(8080, "/hello?name=velo")
 println(str(r.status) + " " + r.body)
-println(h.http_query_get("/halo?nama=velo", "nama"))
+println(h.http_query_get("/hello?name=velo", "name"))
 ```
 
-Impor dengan alias (`as h`) supaya nama seperti `get` tidak bentrok dengan
-modul lain di namespace datar Velo. Semua fungsi publik berawalan `http_`.
+Import with an alias (`as h`) so names such as `get` do not clash with
+other modules in Velo's flat namespace. Every public function carries the
+`http_` prefix.
 
 ## API
 
-- **Nilai**: `Headers`, `Request`, `Response`
-- **Header**: `http_headers_new`, `http_header_add/set/get/has`, `http_header_name/value`, `http_headers_len`
+- **Values**: `Headers`, `Request`, `Response`
+- **Headers**: `http_headers_new`, `http_header_add/set/get/has`, `http_header_name/value`, `http_headers_len`
 - **URL**: `http_path`, `http_query`, `http_query_get`, `http_url_decode`
-- **Server dasar**: `http_listen`, `http_accept`, `http_read_request`, `http_send_response`, `http_close`
+- **Server core**: `http_listen`, `http_accept`, `http_read_request`, `http_send_response`, `http_close`
 - **Client**: `http_exchange`, `http_get`, `http_post`, `http_read_response`
 - **Text**: `http_request_text`, `http_response_text`, `http_response`, `http_response_type`
 
-## Server lengkap (`pkg:http/server`)
+## Full server (`pkg:http/server`)
 
-Route table berbasis data (Velo tidak punya closure), static file yang aman,
-keep-alive, HEAD, 405 + `Allow`, dan run loop:
+Data-driven route table (Velo has no closures), safe static file serving,
+keep-alive, HEAD, 405 with `Allow`, and a run loop:
 
 ```velo
 import "pkg:http/server" as srv
@@ -59,17 +60,24 @@ srv.srv_redirect(s, "/old", "/new")
 srv.srv_run(s)
 ```
 
-- Jenis route: teks, JSON, file, direktori (static), redirect.
-- Path yang ada tetapi metodenya salah → `405` dengan `Allow`; path tak dikenal → `404`; request rusak → status dari codec.
-- `HEAD` didispatch seperti `GET` dan body-nya dibuang, `Content-Length` tetap ukuran sebenarnya.
-- Keep-alive sampai `Server.keepMax` request per koneksi (default 8; set `s.keepMax = 1` untuk mematikan).
-- `srv_dispatch(s, req)` murni tanpa socket, sehingga mudah diuji; `srv_run_once(s)` untuk satu koneksi.
-- `srv_log(req, resp)` menulis satu baris access log ke stderr.
+- Route kinds: text, JSON, file, directory (static), redirect.
+- A path that exists under another method answers `405` with `Allow`; an
+  unknown path `404`; a malformed request the status the codec recorded.
+- `HEAD` is dispatched like `GET` and its body is dropped while
+  `Content-Length` keeps the real size.
+- Keep-alive up to `Server.keepMax` requests per connection (default 8; set
+  `s.keepMax = 1` to disable it).
+- `srv_dispatch(s, req)` is pure (no socket), so it is easy to test;
+  `srv_run_once(s)` serves one connection.
+- `srv_log(req, resp)` writes one access-log line to stderr.
 
-## Batas v1 (jujur)
+## v1 limits (honest)
 
-- HTTP/1.1, satu request per koneksi (`Connection: close`), tanpa keep-alive/pipelining.
-- Tanpa TLS, kompresi, multipart, WebSocket, atau HTTP/2.
-- Client hanya loopback karena `std:net` belum punya resolusi hostname/alamat tujuan.
-- Header dibatasi 64 KiB dan body 8 MiB (`HTTP_MAX_HEAD`/`HTTP_MAX_BODY`).
-- Body didukung lewat `Content-Length` dan `Transfer-Encoding: chunked`.
+- HTTP/1.1, one request per connection by default (`Connection: close`),
+  no pipelining beyond the keep-alive loop.
+- No TLS, compression, multipart, WebSocket, or HTTP/2.
+- The client is loopback-only because `std:net` has no hostname resolution
+  or destination address parameter yet.
+- Headers are capped at 64 KiB and bodies at 8 MiB (`HTTP_MAX_HEAD` /
+  `HTTP_MAX_BODY`).
+- Bodies come from `Content-Length` and `Transfer-Encoding: chunked`.
