@@ -60,7 +60,7 @@ dfn http_wait_readable(fd: Int, ms: Int) -> Bool:
             return true
         left = left - step
         if left > 0:
-            @task_yield()
+            @sleep_ms(1)
     return false
 
 // --- values ---

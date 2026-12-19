@@ -71,6 +71,41 @@ srv.srv_run(s)
   `srv_run_once(s)` serves one connection.
 - `srv_log(req, resp)` writes one access-log line to stderr.
 
+## WebSocket (`pkg:http/ws`)
+
+Server-side RFC 6455: handshake validation, text/binary messages,
+fragmentation, ping/pong, close. No extensions and no TLS (`wss://` needs the
+TLS work from the roadmap).
+
+```velo
+import "pkg:http" as h
+import "pkg:http/ws" as ws
+
+var req = h.http_read_request_head(conn, h.http_limits_default())
+var w = ws.ws_accept(conn, req)
+if not ws.ws_closed(w):
+    var msg = ws.ws_recv(w)          // full message, fragments reassembled
+    ws.ws_send_text(w, "echo " + msg.data)
+    ws.ws_close(w, 1000, "bye")
+```
+
+`ws_recv` answers ping and ignores pong itself; a close frame is echoed and
+returned with `closed = true`.
+
+## Concurrency and shutdown
+
+- `srv_stop_new/set/get`: a shared flag (a `Ptr` to an arena cell) usable from
+  tasks; only `@atomic_add` is an intrinsic, so a load is add(0).
+- `srv_run_until(s, stop)`: the accept loop ends when the flag is set - the
+  in-flight request still gets its response, then the listener closes and the
+  function returns.
+- `srv_pool(s, handler, workers, stop)`: `workers` tasks accept connections and
+  call `handler(fd)`; the handler owns the fd and closes it. A task argument
+  only carries flat fields, so the handler rebuilds the `Server`/routes it
+  needs instead of sharing them (Velo has no closures yet).
+- The accept loop polls with `net_accept_nb` plus a short sleep; a blocking
+  select in one task while another task waits on a socket is not mixed.
+
 ## Limits, streaming, and helpers
 
 - **`Limits`**: `maxHead`, `maxBody`, `maxLine`, `timeoutMs` (0 disables).
@@ -93,8 +128,8 @@ srv.srv_run(s)
 ## v1 limits (honest)
 
 - HTTP/1.1 only; keep-alive is bounded by `Server.keepMax` (no HTTP/2, no
-  WebSocket, no pipelining concurrency on one connection).
-- No TLS.
+  pipelining concurrency on one connection).
+- No TLS, so WebSocket is `ws://` only.
 - No compression on the wire by default (gzip decoding exists; encoding does
   not yet).
 - The client is loopback-only because `std:net` has no hostname resolution

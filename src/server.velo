@@ -27,6 +27,7 @@
 // a function cannot mutate a scalar field of the caller's struct copy.
 
 import "http.velo"
+import "std:net" as net
 
 const SRV_TEXT = 1
 const SRV_FILE = 2
@@ -201,6 +202,12 @@ dfn srv_wants_keep(req: Request) -> Bool:
 // closes, a request asks for close, or keepMax is reached. Returns how many
 // requests were served.
 dfn srv_serve_conn(s: Server, conn: Int) -> Int:
+    return srv_serve_conn_until(s, conn, srv_stop_new())
+
+// srv_serve_conn_until is srv_serve_conn with a shutdown cell: once it is set,
+// the in-flight request still gets its response but the keep-alive loop ends
+// and the connection closes (graceful shutdown).
+dfn srv_serve_conn_until(s: Server, conn: Int, stop: Ptr) -> Int:
     var served = 0
     var open = 1
     while open == 1 and served < s.keepMax:
@@ -212,7 +219,7 @@ dfn srv_serve_conn(s: Server, conn: Int) -> Int:
             if req.method == "HEAD":
                 http_header_set(resp.headers, "Content-Length", str(len(resp.body)))
                 resp.body = ""
-            var keep = srv_wants_keep(req) and served + 1 < s.keepMax
+            var keep = srv_wants_keep(req) and served + 1 < s.keepMax and srv_stop_get(stop) == 0
             if keep:
                 http_header_set(resp.headers, "Connection", "keep-alive")
             else:
@@ -237,4 +244,100 @@ dfn srv_run(s: Server) -> Unit:
 // srv_log writes one access-log line to stderr.
 dfn srv_log(req: Request, resp: Response) -> Unit:
     eprintln(req.method + " " + req.target + " " + str(resp.status))
+    return
+
+// --- shutdown cell ---
+// A shared Int cell in the arena: workers poll it and the owner flips it.
+// Only @atomic_add exists as an intrinsic, so a load is add(0) and a store is
+// add(1) (the cell is a flag, never a counter).
+
+dfn srv_stop_new() -> Ptr:
+    var p = @alloc(8)
+    unsafe:
+        @store_u64(p, 0)
+    return p
+
+dfn srv_stop_set(p: Ptr) -> Unit:
+    unsafe:
+        @atomic_add(p, 1)
+    return
+
+dfn srv_stop_get(p: Ptr) -> Int:
+    var v = 0
+    unsafe:
+        v = @atomic_add(p, 0)
+    return v
+
+// srv_accept_wait accepts when a connection is pending and otherwise sleeps
+// briefly, so a shutdown cell is noticed without a blocking select. A
+// concurrent select while another task waits on a socket confuses the
+// scheduler on PE (the waiter is never woken), so this polls with
+// net_accept_nb instead. Returns -1 when stop is set.
+dfn srv_accept_wait(fd: Int, stop: Ptr) -> Int:
+    while srv_stop_get(stop) == 0:
+        var c = net.net_accept_nb(fd)
+        if c >= 0:
+            return c
+        @sleep_ms(2)
+    return 0 - 1
+
+// srv_run_until serves connections until stop is set, then closes the
+// listener and returns (graceful shutdown of the accept loop).
+dfn srv_run_until(s: Server, stop: Ptr) -> Unit:
+    var conn = srv_accept_wait(s.fd, stop)
+    while conn >= 0:
+        srv_serve_conn_until(s, conn, stop)
+        conn = srv_accept_wait(s.fd, stop)
+    http_close(s.fd)
+    return
+
+// --- worker pool ---
+// One task per worker, each accepting and serving connections through the
+// caller's handler. The handler is a top-level function `(fd: Int) -> Unit`
+// passed by address; it owns the connection and must close it (it may build
+// its own Server with routes, serve a WebSocket, or anything else).
+//
+// The pool is the concurrent form expressible in Velo today: a task argument
+// is copied into the task arena as flat fields, so a rich Server value (with
+// its route array) cannot cross the boundary - the handler reconstructs what
+// it needs instead of sharing it.
+
+struct PoolArg:
+    fd: Int
+    handler: Ptr
+    stop: Ptr
+
+dfn srv_pool_worker(arg: Ptr) -> Unit:
+    var fd = 0
+    var handler = arg
+    var stop = arg
+    unsafe:
+        fd = @load_u64(arg)
+        handler = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
+        stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 16)))
+    while srv_stop_get(stop) == 0:
+        var conn = srv_accept_wait(fd, stop)
+        if conn < 0:
+            return
+        unsafe:
+            @call_ptr(handler, conn)
+    return
+
+// srv_pool runs `workers` tasks and joins them. It returns once stop is set
+// (each worker notices within ~100 ms) or the listener fails.
+dfn srv_pool(s: Server, handler: Ptr, workers: Int, stop: Ptr) -> Unit:
+    // Task handles are Ptr; the element initializer is never stored because
+    // the array starts empty.
+    var hs: [Ptr] = make_array(0, @str_ptr(""))
+    var i = 0
+    while i < workers:
+        var a = PoolArg(s.fd, handler, stop)
+        unsafe:
+            push(hs, @task_spawn(@addr(srv_pool_worker), @addr(a), 24))
+        i = i + 1
+    i = 0
+    while i < len(hs):
+        unsafe:
+            @task_join(hs[i])
+        i = i + 1
     return
