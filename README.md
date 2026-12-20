@@ -161,7 +161,26 @@ var resp2 = https.https_get_to(net.ipv4(127, 0, 0, 1), "localhost", 19443, "/", 
 `https_get` resolves the host (`dns`), opens the TLS 1.3 connection,
 verifies the certificate chain (signature, hostname/SAN, validity) against
 `roots`, and returns the raw HTTP response (`""` on any failure).
-`https_get_to` takes an explicit address for pinning or tests.
+`https_get` returns the decoded response body: it follows up to five
+redirects, unwraps `Transfer-Encoding: chunked` and `Content-Encoding: gzip`,
+and falls back to the built-in CA store when no roots are given (an IP
+literal is accepted as the host). `https_get_to` takes an explicit address
+and returns the raw response for pinning or tests.
+
+Serving HTTPS reuses the normal `Server` routing:
+
+```velo
+import "pkg:http/https" as https
+import "pkg:http/server" as srv
+
+var s = srv.srv_new(443)
+srv.srv_text(s, "GET", "/hello", "hi")
+https.https_serve(s, cert)        // cert: tls.TlsSrvCert
+```
+
+`https_accept` runs the TLS 1.3 handshake, `https_read_request` /
+`https_respond` exchange one HTTP request/response over the session, and
+`https_serve` loops over connections (keep-alive up to `s.keepMax`).
 
 ## HTTPS (`pkg:http/https`)
 
@@ -179,7 +198,11 @@ var resp2 = https.https_get_to(net.ipv4(127, 0, 0, 1), "localhost", 19443, "/", 
 `https_get` resolves the host (`dns`), opens the TLS 1.3 connection,
 verifies the certificate chain (signature, hostname/SAN, validity) against
 `roots`, and returns the raw HTTP response (`""` on any failure).
-`https_get_to` takes an explicit address for pinning or tests.
+`https_get` returns the decoded response body: it follows up to five
+redirects, unwraps `Transfer-Encoding: chunked` and `Content-Encoding: gzip`,
+and falls back to the built-in CA store when no roots are given (an IP
+literal is accepted as the host). `https_get_to` takes an explicit address
+and returns the raw response for pinning or tests.
 
 ## v1 limits (honest)
 

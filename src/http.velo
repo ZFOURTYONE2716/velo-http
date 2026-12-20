@@ -623,6 +623,12 @@ dfn http_read_request_head(fd: Int, lim: Limits) -> Request:
     if bad[0] != 0:
         req.bad = bad[0]
         return req
+    return http_parse_request_head(head)
+
+// http_parse_request_head parses a complete request head (request line and
+// headers, ending with a blank line) from text.
+dfn http_parse_request_head(head: Str) -> Request:
+    var req = Request("", "", "", http_headers_new(), "", 0)
     var lines = http_split_lines(head)
     if len(lines) == 0:
         req.bad = 400
@@ -747,6 +753,31 @@ dfn http_response_text(r: Response) -> Str:
     if chunked:
         return out + "\r\n" + http_chunk_encode(r.body) + "0\r\n\r\n"
     return out + "\r\n" + r.body
+
+// http_dechunk decodes a chunked transfer body.
+dfn http_dechunk(s: Str) -> Str:
+    var out = ""
+    var at = 0
+    while at < len(s):
+        var nl = http_find(s, 10, at)
+        if nl < 0:
+            return out
+        var lineEnd = nl
+        if lineEnd > at and s[lineEnd - 1] == 13:
+            lineEnd = lineEnd - 1
+        var line = http_trim(slice(s, at, lineEnd))
+        var semi = http_find(line, 59, 0)
+        if semi >= 0:
+            line = slice(line, 0, semi)
+        var n = http_parse_hex(line)
+        if n <= 0:
+            return out
+        var start = nl + 1
+        if start + n > len(s):
+            return out + slice(s, start, len(s))
+        out = out + slice(s, start, start + n)
+        at = start + n + 2
+    return out
 
 // http_chunk_encode wraps one payload as a chunk ("" stays empty).
 dfn http_chunk_encode(s: Str) -> Str:
