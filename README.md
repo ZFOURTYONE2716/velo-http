@@ -1,14 +1,22 @@
 # http
 
-HTTP/1.1 subset in pure Velocode, over `std:net`. No external dependency.
+HTTP/1.1, WebSocket, DNS and HTTPS for Velocode, in pure Velo over
+`std:net`. No external dependency beyond `pkg:crypto` for TLS.
 
-## Usage
+## Installation
 
 ```toml
 # your project's velo.toml
 [dependencies]
-http = { path = "../http" }
+http = "github:ZFOURTYONE2716/velo-http"
+crypto = "github:ZFOURTYONE2716/velo-crypto"
 ```
+
+Import with an alias (`as h`) so names such as `get` do not clash with other
+modules in Velo's flat namespace. Every public function carries the `http_`
+prefix.
+
+## Quick start
 
 ```velo
 import "pkg:http" as h
@@ -30,20 +38,47 @@ println(str(r.status) + " " + r.body)
 println(h.http_query_get("/hello?name=velo", "name"))
 ```
 
-Import with an alias (`as h`) so names such as `get` do not clash with
-other modules in Velo's flat namespace. Every public function carries the
-`http_` prefix.
+## Modules
 
-## API
+| import | contents |
+|---|---|
+| `pkg:http` | request/response codec, headers, URL helpers, chunked bodies, client and server primitives |
+| `pkg:http/server` | route table, static files, keep-alive, graceful shutdown, worker pool |
+| `pkg:http/ws` | server-side RFC 6455 WebSocket |
+| `pkg:http/dns` | hosts file and UDP DNS resolver (RFC 1035) |
+| `pkg:http/https` | TLS 1.3 client and server on top of `pkg:crypto/tls` |
+
+## pkg:http
 
 - **Values**: `Headers`, `Request`, `Response`
-- **Headers**: `http_headers_new`, `http_header_add/set/get/has`, `http_header_name/value`, `http_headers_len`
+- **Headers**: `http_headers_new`, `http_header_add/set/get/has`,
+  `http_header_name/value`, `http_headers_len`
 - **URL**: `http_path`, `http_query`, `http_query_get`, `http_url_decode`
-- **Server core**: `http_listen`, `http_accept`, `http_read_request`, `http_send_response`, `http_close`
+- **Server core**: `http_listen`, `http_accept`, `http_read_request`,
+  `http_send_response`, `http_close`
 - **Client**: `http_exchange`, `http_get`, `http_post`, `http_read_response`
-- **Text**: `http_request_text`, `http_response_text`, `http_response`, `http_response_type`
+- **Text**: `http_request_text`, `http_response_text`, `http_response`,
+  `http_response_type`
+- **Streaming**: `http_read_request_head` parses the head and leaves the body
+  in the socket; `http_body_new(fd, headers)` + `http_body_read(b, max)` +
+  `http_body_done(b)` stream it without holding the whole body in memory.
+  Chunked responses: set `Transfer-Encoding: chunked`, then `http_send_head`,
+  `http_send_chunk`, `http_send_chunk_end`; `http_dechunk` decodes a chunked
+  body from text.
+- **Forms and multipart**: `http_params_parse/encode/get`,
+  `http_multipart_parse/build`, `http_part_get`
+- **Cookies**: `http_cookie_get(req, name)`,
+  `http_cookie_add(resp, name, value, attrs)`
+- **Conditional, range and dates**: `http_serve_bytes/file` answer
+  `If-None-Match` (304) and `Range` (206); `http_etag`, `http_date`,
+  `http_date_now`
+- **Compression**: `gzip_decode` (RFC 1952 + inflate, CRC and size verified),
+  `http_decode_body(headers, body)`
+- **Limits**: `Limits` carries `maxHead`, `maxBody`, `maxLine`, `timeoutMs`
+  (0 disables). `http_read_request_lim` / `http_read_response_lim` take one;
+  timeouts poll in short slices and yield, so other tasks keep running.
 
-## Full server (`pkg:http/server`)
+## pkg:http/server
 
 Data-driven route table (Velo has no closures), safe static file serving,
 keep-alive, HEAD, 405 with `Allow`, and a run loop:
@@ -66,16 +101,16 @@ srv.srv_run(s)
 - `HEAD` is dispatched like `GET` and its body is dropped while
   `Content-Length` keeps the real size.
 - Keep-alive up to `Server.keepMax` requests per connection (default 8; set
-  `s.keepMax = 1` to disable it).
+  `s.keepMax = 1` to disable).
 - `srv_dispatch(s, req)` is pure (no socket), so it is easy to test;
-  `srv_run_once(s)` serves one connection.
-- `srv_log(req, resp)` writes one access-log line to stderr.
+  `srv_run_once(s)` serves one connection; `srv_log(req, resp)` writes one
+  access-log line to stderr.
 
-## WebSocket (`pkg:http/ws`)
+## pkg:http/ws
 
-Server-side RFC 6455: handshake validation, text/binary messages,
-fragmentation, ping/pong, close. No extensions and no TLS (`wss://` needs the
-TLS work from the roadmap).
+Server-side RFC 6455 WebSocket: handshake validation, text/binary messages,
+fragmentation, ping/pong, close. No extensions; `ws://` only (the TLS layer is
+available but the WebSocket upgrade is not yet wired over it).
 
 ```velo
 import "pkg:http" as h
@@ -92,43 +127,9 @@ if not ws.ws_closed(w):
 `ws_recv` answers ping and ignores pong itself; a close frame is echoed and
 returned with `closed = true`.
 
-## Concurrency and shutdown
+## pkg:http/dns
 
-- `srv_stop_new/set/get`: a shared flag (a `Ptr` to an arena cell) usable from
-  tasks; only `@atomic_add` is an intrinsic, so a load is add(0).
-- `srv_run_until(s, stop)`: the accept loop ends when the flag is set - the
-  in-flight request still gets its response, then the listener closes and the
-  function returns.
-- `srv_pool(s, handler, workers, stop)`: `workers` tasks accept connections and
-  call `handler(fd)`; the handler owns the fd and closes it. A task argument
-  only carries flat fields, so the handler rebuilds the `Server`/routes it
-  needs instead of sharing them (Velo has no closures yet).
-- The accept loop polls with `net_accept_nb` plus a short sleep; a blocking
-  select in one task while another task waits on a socket is not mixed.
-
-## Limits, streaming, and helpers
-
-- **`Limits`**: `maxHead`, `maxBody`, `maxLine`, `timeoutMs` (0 disables).
-  `http_read_request_lim` / `http_read_response_lim` take one;
-  `Server.lim` defaults to 64 KiB / 8 MiB / 8192 / 5000 ms. Timeouts poll in
-  short slices and yield, so other tasks keep running.
-- **Streaming bodies**: `http_read_request_head` parses the head and leaves the
-  body in the socket; `http_body_new(fd, headers)` + `http_body_read(b, max)` +
-  `http_body_done(b)` stream it without holding the whole body in memory.
-- **Chunked responses**: set `Transfer-Encoding: chunked`, then
-  `http_send_head`, `http_send_chunk`, `http_send_chunk_end`.
-- **Forms and multipart**: `http_params_parse/encode/get`,
-  `http_multipart_parse/build`, `http_part_get`.
-- **Cookies**: `http_cookie_get(req, name)`, `http_cookie_add(resp, name, value, attrs)`.
-- **Conditional/range/date**: `http_serve_bytes/file` answer `If-None-Match`
-  (304) and `Range` (206), `http_etag`, `http_date`, `http_date_now`.
-- **Compression**: `gzip_decode` (RFC 1952 + inflate, CRC and size verified),
-  `http_decode_body(headers, body)`.
-
-## DNS (`pkg:http/dns`)
-
-Hosts file first, then a UDP query (RFC 1035), pure Velo over
-`std:net.net_udp`:
+Hosts file first, then a UDP query (RFC 1035):
 
 ```velo
 import "pkg:http/dns" as dns
@@ -145,27 +146,26 @@ if ip >= 0:
   testable without a network; `dns_udp_exchange` is the transport.
 - `dns_parse_ipv4` / `dns_ipv4_str` convert dotted-quad text.
 
-## HTTPS (`pkg:http/https`)
+## pkg:http/https
 
-TLS 1.3 on top of `pkg:crypto/tls` (declared as a dependency in
-`velo.toml`):
+TLS 1.3 on top of `pkg:crypto/tls`:
 
 ```velo
 import "pkg:http/https" as https
+import "std:net" as net
 
-var ca: [Str] = [caDer]                 // trusted roots (DER)
-var resp = https.https_get("example.com", 443, "/", ca)
-var resp2 = https.https_get_to(net.ipv4(127, 0, 0, 1), "localhost", 19443, "/", ca)
+var ca: [Str] = [caDer]                 // optional trusted roots (DER)
+var body = https.https_get("example.com", 443, "/", ca)
+var raw = https.https_get_to(net.ipv4(127, 0, 0, 1), "localhost", 19443, "/", ca)
 ```
 
-`https_get` resolves the host (`dns`), opens the TLS 1.3 connection,
-verifies the certificate chain (signature, hostname/SAN, validity) against
-`roots`, and returns the raw HTTP response (`""` on any failure).
-`https_get` returns the decoded response body: it follows up to five
-redirects, unwraps `Transfer-Encoding: chunked` and `Content-Encoding: gzip`,
-and falls back to the built-in CA store when no roots are given (an IP
-literal is accepted as the host). `https_get_to` takes an explicit address
-and returns the raw response for pinning or tests.
+`https_get` resolves the host (`dns`), opens the TLS 1.3 connection, verifies
+the certificate chain (signature, hostname/SAN, validity) against `roots`,
+and returns the decoded response body: it follows up to five redirects,
+unwraps `Transfer-Encoding: chunked` and `Content-Encoding: gzip`, and falls
+back to the built-in CA store when no roots are given (an IP literal is
+accepted as the host). `https_get_to` takes an explicit address and returns
+the raw response for pinning or tests.
 
 Serving HTTPS reuses the normal `Server` routing:
 
@@ -182,37 +182,37 @@ https.https_serve(s, cert)        // cert: tls.TlsSrvCert
 `https_respond` exchange one HTTP request/response over the session, and
 `https_serve` loops over connections (keep-alive up to `s.keepMax`).
 
-## HTTPS (`pkg:http/https`)
+## Concurrency and shutdown
 
-TLS 1.3 on top of `pkg:crypto/tls` (declared as a dependency in
-`velo.toml`):
+- `srv_stop_new/set/get`: a shared flag (a `Ptr` to an arena cell) usable from
+  tasks; only `@atomic_add` is an intrinsic, so a load is add(0).
+- `srv_run_until(s, stop)`: the accept loop ends when the flag is set - the
+  in-flight request still gets its response, then the listener closes and the
+  function returns.
+- `srv_pool(s, handler, workers, stop)`: `workers` tasks accept connections
+  and call `handler(fd)`; the handler owns the fd and closes it. A task
+  argument only carries flat fields, so the handler rebuilds the
+  `Server`/routes it needs instead of sharing them.
+- The accept loop polls with `net_accept_nb` plus a short sleep; a blocking
+  select in one task while another task waits on a socket is not mixed.
 
-```velo
-import "pkg:http/https" as https
-
-var ca: [Str] = [caDer]                 // trusted roots (DER)
-var resp = https.https_get("example.com", 443, "/", ca)
-var resp2 = https.https_get_to(net.ipv4(127, 0, 0, 1), "localhost", 19443, "/", ca)
-```
-
-`https_get` resolves the host (`dns`), opens the TLS 1.3 connection,
-verifies the certificate chain (signature, hostname/SAN, validity) against
-`roots`, and returns the raw HTTP response (`""` on any failure).
-`https_get` returns the decoded response body: it follows up to five
-redirects, unwraps `Transfer-Encoding: chunked` and `Content-Encoding: gzip`,
-and falls back to the built-in CA store when no roots are given (an IP
-literal is accepted as the host). `https_get_to` takes an explicit address
-and returns the raw response for pinning or tests.
-
-## v1 limits (honest)
+## Scope
 
 - HTTP/1.1 only; keep-alive is bounded by `Server.keepMax` (no HTTP/2, no
   pipelining concurrency on one connection).
-- No TLS, so WebSocket is `ws://` only.
-- No compression on the wire by default (gzip decoding exists; encoding does
-  not yet).
-- The client is loopback-only because `std:net` has no hostname resolution
-  or destination address parameter yet.
+- Bodies are framed by `Content-Length` or `Transfer-Encoding: chunked`.
 - Heads are capped at 64 KiB and bodies at 8 MiB by default - configurable,
   and streaming avoids the body cap when you use the `Body` reader.
-- Bodies are framed by `Content-Length` or `Transfer-Encoding: chunked`.
+- gzip decoding exists; encoding does not yet.
+- The plain-HTTP client targets loopback; hostname resolution comes from
+  `pkg:http/dns` and is used by the HTTPS client.
+
+## Testing
+
+Tests are plain Velo programs in `tests/`, run from the package directory:
+
+```sh
+velocode run tests/smoke.velo
+velocode run tests/server_smoke.velo
+velocode run tests/https_smoke.velo    # needs a local TLS server on 19443
+```
