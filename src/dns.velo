@@ -1,0 +1,234 @@
+// DNS resolution helpers, pure Velo on top of the http package utilities.
+//
+// Lookup order: the hosts file first (cheap, no network), then a UDP query
+// to a resolver. The UDP transport is @net_udp (std:net); this module owns
+// the message format (RFC 1035) and the hosts parsing, which are pure
+// functions and therefore testable without a network.
+//
+//   var ip = dns_lookup("example.com")
+//   if ip >= 0:
+//       println(dns_ipv4_str(ip))
+
+import "http.velo"
+import "std:net" as net
+import "std:str" as strm
+
+const DNS_TYPE_A = 1
+const DNS_CLASS_IN = 1
+
+// dns_hosts_path is the platform hosts file.
+dfn dns_hosts_path() -> Str:
+    if @platform() == "windows":
+        return "C:\\Windows\\System32\\drivers\\etc\\hosts"
+    return "/etc/hosts"
+
+dfn dns_dec(s: Str) -> Int:
+    if len(s) == 0 or len(s) > 9:
+        return 0 - 1
+    var v = 0
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if c < 48 or c > 57:
+            return 0 - 1
+        v = v * 10 + (c - 48)
+        i = i + 1
+    return v
+
+// dns_parse_ipv4 parses dotted-quad text into a packed IPv4 int (the same
+// layout as std:net.ipv4); -1 when invalid.
+dfn dns_parse_ipv4(s: Str) -> Int:
+    var parts: [Int] = make_array(0, 0)
+    var start = 0
+    var i = 0
+    while i <= len(s):
+        if i == len(s) or s[i] == 46:
+            var v = dns_dec(slice(s, start, i))
+            if v < 0 or v > 255:
+                return 0 - 1
+            push(parts, v)
+            start = i + 1
+        i = i + 1
+    if len(parts) != 4:
+        return 0 - 1
+    return parts[0] + parts[1] * 256 + parts[2] * 65536 + parts[3] * 16777216
+
+dfn dns_ipv4_str(ip: Int) -> Str:
+    return str(ip & 255) + "." + str((ip >> 8) & 255) + "." + str((ip >> 16) & 255) + "." + str((ip >> 24) & 255)
+
+// dns_fields splits on spaces, tabs and CR (hosts lines are whitespace
+// separated).
+dfn dns_fields(s: Str) -> [Str]:
+    var out: [Str] = make_array(0, "")
+    var cur = ""
+    var i = 0
+    while i <= len(s):
+        var isSep = i == len(s)
+        if not isSep:
+            var c = s[i]
+            isSep = c == 32 or c == 9 or c == 13
+        if isSep:
+            if len(cur) > 0:
+                push(out, cur)
+                cur = ""
+        else:
+            cur = cur + slice(s, i, i + 1)
+        i = i + 1
+    return out
+
+// dns_hosts_lookup_in resolves host from one hosts file ("IP name [alias]").
+dfn dns_hosts_lookup_in(path: Str, host: Str) -> Int:
+    if not file_exists(path):
+        return 0 - 1
+    var lines = strm.split(read_file(path), "\n")
+    var want = http_lower(host)
+    var i = 0
+    while i < len(lines):
+        var ln = lines[i]
+        var hash = http_find(ln, 35, 0)
+        if hash >= 0:
+            ln = slice(ln, 0, hash)
+        var toks = dns_fields(ln)
+        if len(toks) >= 2:
+            var ip = dns_parse_ipv4(toks[0])
+            if ip >= 0:
+                var j = 1
+                while j < len(toks):
+                    if http_lower(toks[j]) == want:
+                        return ip
+                    j = j + 1
+        i = i + 1
+    return 0 - 1
+
+dfn dns_hosts_lookup(host: Str) -> Int:
+    return dns_hosts_lookup_in(dns_hosts_path(), host)
+
+// dns_query builds an A query for host with the given 16-bit id.
+dfn dns_query(host: Str, id: Int) -> Str:
+    var out: [Int] = make_array(0, 0)
+    push(out, (id >> 8) & 255)
+    push(out, id & 255)
+    push(out, 1)    // flags: RD
+    push(out, 0)
+    push(out, 0)    // qdcount = 1
+    push(out, 1)
+    push(out, 0)    // ancount
+    push(out, 0)
+    push(out, 0)    // nscount
+    push(out, 0)
+    push(out, 0)    // arcount
+    push(out, 0)
+    var start = 0
+    var i = 0
+    while i <= len(host):
+        if i == len(host) or host[i] == 46:
+            var label = slice(host, start, i)
+            if len(label) == 0 or len(label) > 63:
+                return ""
+            push(out, len(label))
+            var j = 0
+            while j < len(label):
+                push(out, label[j])
+                j = j + 1
+            start = i + 1
+        i = i + 1
+    push(out, 0)    // root
+    push(out, 0)    // qtype A
+    push(out, DNS_TYPE_A)
+    push(out, 0)
+    push(out, DNS_CLASS_IN)
+    return str_from_bytes(out)
+
+// dns_skip_name returns the index just past a (possibly compressed) name.
+dfn dns_skip_name(pkt: Str, at: Int) -> Int:
+    var i = at
+    while i < len(pkt):
+        var l = pkt[i]
+        if l == 0:
+            return i + 1
+        if l & 192 == 192:
+            return i + 2
+        i = i + 1 + l
+    return i
+
+// dns_parse_response returns the first A record address, or -1 on a
+// malformed packet, an id mismatch, or a nonzero rcode.
+dfn dns_parse_response(pkt: Str, id: Int) -> Int:
+    if len(pkt) < 12:
+        return 0 - 1
+    if ((pkt[0] << 8) | pkt[1]) != (id & 65535):
+        return 0 - 1
+    var flags = (pkt[2] << 8) | pkt[3]
+    if flags & 15 != 0:
+        return 0 - 1
+    if flags & 128 == 0:
+        return 0 - 1
+    var qd = (pkt[4] << 8) | pkt[5]
+    var an = (pkt[6] << 8) | pkt[7]
+    var at = 12
+    var i = 0
+    while i < qd:
+        at = dns_skip_name(pkt, at)
+        at = at + 4
+        i = i + 1
+    i = 0
+    while i < an:
+        at = dns_skip_name(pkt, at)
+        if at + 10 > len(pkt):
+            return 0 - 1
+        var typ = (pkt[at] << 8) | pkt[at + 1]
+        var rdlen = (pkt[at + 8] << 8) | pkt[at + 9]
+        at = at + 10
+        if typ == DNS_TYPE_A and rdlen == 4 and at + 4 <= len(pkt):
+            return pkt[at] + pkt[at + 1] * 256 + pkt[at + 2] * 65536 + pkt[at + 3] * 16777216
+        at = at + rdlen
+        i = i + 1
+    return 0 - 1
+
+// dns_read_str reads up to n bytes from a socket into a Str.
+dfn dns_read_str(fd: Int, n: Int) -> Str:
+    var buf = @alloc(n)
+    var got = net.net_read(fd, buf, n)
+    var out: [Int] = make_array(0, 0)
+    if got > 0:
+        unsafe:
+            var base = @pbits(buf)
+            var i = 0
+            while i < got:
+                push(out, @load_u8(@pfrombits(base + i)))
+                i = i + 1
+    @free(buf)
+    return str_from_bytes(out)
+
+// dns_udp_exchange sends one query to serverIp and returns the raw reply
+// ("" on a socket failure or an empty/timeout answer).
+dfn dns_udp_exchange(host: Str, serverIp: Int, id: Int) -> Str:
+    var sock = net.net_udp(serverIp, 53)
+    if sock < 0:
+        return ""
+    var q = dns_query(host, id)
+    if len(q) == 0:
+        net.net_close(sock)
+        return ""
+    net.net_write_all(sock, @str_ptr(q), len(q))
+    var reply = dns_read_str(sock, 4096)
+    net.net_close(sock)
+    return reply
+
+// dns_lookup resolves host: hosts file first, then the UDP resolver.
+// serverIp <= 0 uses 8.8.8.8. Returns a packed IPv4 int or -1.
+dfn dns_lookup(host: Str) -> Int:
+    return dns_lookup_with(host, 134744072)   // 8.8.8.8
+
+dfn dns_lookup_with(host: Str, serverIp: Int) -> Int:
+    var literal = dns_parse_ipv4(host)
+    if literal >= 0:
+        return literal
+    var fromHosts = dns_hosts_lookup(host)
+    if fromHosts >= 0:
+        return fromHosts
+    var id = (@time_ns() >> 4) & 65535
+    var reply = dns_udp_exchange(host, serverIp, id)
+    if len(reply) == 0:
+        return 0 - 1
+    return dns_parse_response(reply, id)

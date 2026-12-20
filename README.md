@@ -125,6 +125,26 @@ returned with `closed = true`.
 - **Compression**: `gzip_decode` (RFC 1952 + inflate, CRC and size verified),
   `http_decode_body(headers, body)`.
 
+## DNS (`pkg:http/dns`)
+
+Hosts file first, then a UDP query (RFC 1035), pure Velo over
+`std:net.net_udp`:
+
+```velo
+import "pkg:http/dns" as dns
+
+var ip = dns.dns_lookup("example.com")     // hosts, then 8.8.8.8
+if ip >= 0:
+    println(dns.dns_ipv4_str(ip))
+```
+
+- `dns_lookup(host)` / `dns_lookup_with(host, serverIp)`: hosts file, then
+  UDP (default resolver 8.8.8.8).
+- `dns_hosts_lookup(path-in)` reads `/etc/hosts` (or the Windows hosts file).
+- `dns_query` and `dns_parse_response` are pure, so message handling is
+  testable without a network; `dns_udp_exchange` is the transport.
+- `dns_parse_ipv4` / `dns_ipv4_str` convert dotted-quad text.
+
 ## v1 limits (honest)
 
 - HTTP/1.1 only; keep-alive is bounded by `Server.keepMax` (no HTTP/2, no
