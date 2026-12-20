@@ -1,0 +1,49 @@
+// HTTPS (TLS 1.3) for pkg:http, built on pkg:crypto/tls.
+//
+//   var roots: [Str] = [caDer]          // trusted CA certificates (DER)
+//   var body = https_get("example.com", 443, "/", roots)
+
+// x509 first: visibility is only registered when a module is first loaded.
+import "pkg:crypto/x509"
+import "http.velo"
+import "dns.velo"
+import "pkg:crypto/tls" as tls
+import "std:net" as net
+import "std:time" as time
+
+// https_get performs GET path over TLS 1.3 to host:port. The certificate
+// chain is verified against `roots` (DER certificates) for `host` at the
+// current time; the response is returned raw, "" on any failure.
+dfn https_get(host: Str, port: Int, path: Str, roots: [Str]) -> Str:
+    var ip = dns_lookup(host)
+    if ip < 0:
+        return ""
+    return https_get_to(ip, host, port, path, roots)
+
+// https_get_to is https_get with an explicit address (pinning, tests).
+dfn https_get_to(ip: Int, host: Str, port: Int, path: Str, roots: [Str]) -> Str:
+    var fd = net.net_connect_to(ip, port)
+    if fd < 0:
+        return ""
+    var r = tls.tls_client_handshake(fd, host)
+    if not r.ok:
+        net.net_close(fd)
+        return ""
+    var now = time.epoch_ms() / 1000
+    if not x509_verify_chain(r.chain, roots, host, now):
+        net.net_close(fd)
+        return ""
+    var req = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"
+    var st = tls.tls_app_write(fd, r, req)
+    var resp = ""
+    var guard = 0
+    while guard < 256:
+        var rd = tls.tls_app_read(fd, st)
+        st = rd.next
+        if len(rd.data) > 0:
+            resp = resp + rd.data
+        if rd.closed:
+            guard = 256
+        guard = guard + 1
+    net.net_close(fd)
+    return resp

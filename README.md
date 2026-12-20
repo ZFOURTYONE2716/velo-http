@@ -145,6 +145,42 @@ if ip >= 0:
   testable without a network; `dns_udp_exchange` is the transport.
 - `dns_parse_ipv4` / `dns_ipv4_str` convert dotted-quad text.
 
+## HTTPS (`pkg:http/https`)
+
+TLS 1.3 on top of `pkg:crypto/tls` (declared as a dependency in
+`velo.toml`):
+
+```velo
+import "pkg:http/https" as https
+
+var ca: [Str] = [caDer]                 // trusted roots (DER)
+var resp = https.https_get("example.com", 443, "/", ca)
+var resp2 = https.https_get_to(net.ipv4(127, 0, 0, 1), "localhost", 19443, "/", ca)
+```
+
+`https_get` resolves the host (`dns`), opens the TLS 1.3 connection,
+verifies the certificate chain (signature, hostname/SAN, validity) against
+`roots`, and returns the raw HTTP response (`""` on any failure).
+`https_get_to` takes an explicit address for pinning or tests.
+
+## HTTPS (`pkg:http/https`)
+
+TLS 1.3 on top of `pkg:crypto/tls` (declared as a dependency in
+`velo.toml`):
+
+```velo
+import "pkg:http/https" as https
+
+var ca: [Str] = [caDer]                 // trusted roots (DER)
+var resp = https.https_get("example.com", 443, "/", ca)
+var resp2 = https.https_get_to(net.ipv4(127, 0, 0, 1), "localhost", 19443, "/", ca)
+```
+
+`https_get` resolves the host (`dns`), opens the TLS 1.3 connection,
+verifies the certificate chain (signature, hostname/SAN, validity) against
+`roots`, and returns the raw HTTP response (`""` on any failure).
+`https_get_to` takes an explicit address for pinning or tests.
+
 ## v1 limits (honest)
 
 - HTTP/1.1 only; keep-alive is bounded by `Server.keepMax` (no HTTP/2, no
