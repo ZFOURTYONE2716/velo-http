@@ -9,7 +9,7 @@ struct SArg:
 
 dfn stopper(arg: Ptr) -> Unit:
     var stop = @alloc(8)
-    unsafe:
+    [unlock-memory-partial]:
         stop = @pfrombits(@load_u64(arg))
     @sleep_ms(50)
     var r = http_get(18996, "/")
@@ -22,7 +22,7 @@ srv_text(srvA, "GET", "/", "ok")
 var stopA = srv_stop_new()
 var a = SArg(stopA)
 var t = @alloc(8)
-unsafe:
+[unlock-memory-partial]:
     t = tk.task_spawn(@addr(stopper), @addr(a), 8)
 srv_run_until(srvA, stopA)
 tk.task_join(t)
@@ -46,11 +46,11 @@ dfn handle(fd: Int) -> Unit:
 dfn pooltask(arg: Ptr) -> Unit:
     var fd = 0
     var stop = @alloc(8)
-    unsafe:
+    [unlock-memory-partial]:
         fd = @load_u64(arg)
         stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
     var s = srv_new_fd(fd)
-    unsafe:
+    [unlock-memory-partial]:
         srv_pool(s, @addr(handle), 2, stop)
     return
 
@@ -58,7 +58,7 @@ var srvB = srv_new(18997)
 var stopB = srv_stop_new()
 var b = PArg(srvB.fd, stopB)
 var t2 = @alloc(8)
-unsafe:
+[unlock-memory-partial]:
     t2 = tk.task_spawn(@addr(pooltask), @addr(b), 16)
 var p1 = http_get(18997, "/")
 var p2 = http_get(18997, "/")

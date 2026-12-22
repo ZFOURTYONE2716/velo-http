@@ -191,7 +191,7 @@ dfn dns_read_str(fd: Int, n: Int) -> Str:
     var got = net.net_read(fd, buf, n)
     var out: [Int] = make_array(0, 0)
     if got > 0:
-        unsafe:
+        [unlock-memory-partial]:
             var base = @pbits(buf)
             var i = 0
             while i < got:

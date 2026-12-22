@@ -11,7 +11,7 @@ struct TArg:
 // request, and an oversized body that must be rejected by Limits.maxBody.
 dfn worker(arg: Ptr) -> Unit:
     var fd = 0
-    unsafe:
+    [unlock-memory-partial]:
         fd = @load_u64(arg)
     var lim = Limits(4096, 8, 4096, 400)
     var i = 0
@@ -55,7 +55,7 @@ var port = 18991
 var srv = http_listen(port)
 var a = TArg(srv)
 var h = @alloc(8)
-unsafe:
+[unlock-memory-partial]:
     h = tk.task_spawn(@addr(worker), @addr(a), 8)
 
 // 1. chunked response: the client decoder must reassemble the body
@@ -86,7 +86,7 @@ var idle = net.net_connect(port)
 var t0 = @time_ns()
 var one = "x"
 var got = 0
-unsafe:
+[unlock-memory-partial]:
     got = net.net_read(idle, @str_ptr(one), 1)
 var dt = (@time_ns() - t0) / 1000000
 net.net_close(idle)

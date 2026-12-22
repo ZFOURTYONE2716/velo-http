@@ -13,7 +13,7 @@ struct TArg:
 
 dfn server(arg: Ptr) -> Unit:
     var fd = 0
-    unsafe:
+    [unlock-memory-partial]:
         fd = @load_u64(arg)
     var conn = http_accept(fd)
     var lim = Limits(4096, 4096, 4096, 2000)
@@ -33,7 +33,7 @@ var port = 18995
 var srvfd = http_listen(port)
 var a = TArg(srvfd)
 var h = @alloc(8)
-unsafe:
+[unlock-memory-partial]:
     h = tk.task_spawn(@addr(server), @addr(a), 8)
 
 var fd = net.net_connect(port)

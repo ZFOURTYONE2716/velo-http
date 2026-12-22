@@ -253,18 +253,18 @@ dfn srv_log(req: Request, resp: Response) -> Unit:
 
 dfn srv_stop_new() -> Ptr:
     var p = @alloc(8)
-    unsafe:
+    [unlock-memory-partial]:
         @store_u64(p, 0)
     return p
 
 dfn srv_stop_set(p: Ptr) -> Unit:
-    unsafe:
+    [unlock-memory-partial]:
         @atomic_add(p, 1)
     return
 
 dfn srv_stop_get(p: Ptr) -> Int:
     var v = 0
-    unsafe:
+    [unlock-memory-partial]:
         v = @atomic_add(p, 0)
     return v
 
@@ -311,7 +311,7 @@ dfn srv_pool_worker(arg: Ptr) -> Unit:
     var fd = 0
     var handler = arg
     var stop = arg
-    unsafe:
+    [unlock-memory-partial]:
         fd = @load_u64(arg)
         handler = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
         stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 16)))
@@ -319,7 +319,7 @@ dfn srv_pool_worker(arg: Ptr) -> Unit:
         var conn = srv_accept_wait(fd, stop)
         if conn < 0:
             return
-        unsafe:
+        [unlock-memory-partial]:
             @call_ptr(handler, conn)
     return
 
@@ -332,12 +332,12 @@ dfn srv_pool(s: Server, handler: Ptr, workers: Int, stop: Ptr) -> Unit:
     var i = 0
     while i < workers:
         var a = PoolArg(s.fd, handler, stop)
-        unsafe:
+        [unlock-memory-partial]:
             push(hs, @task_spawn(@addr(srv_pool_worker), @addr(a), 24))
         i = i + 1
     i = 0
     while i < len(hs):
-        unsafe:
+        [unlock-memory-partial]:
             @task_join(hs[i])
         i = i + 1
     return

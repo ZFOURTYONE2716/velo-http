@@ -39,7 +39,7 @@ println(str(srv_dispatch(s, badReq).status))
 
 dfn worker(arg: Ptr) -> Unit:
     var fd = 0
-    unsafe:
+    [unlock-memory-partial]:
         fd = @load_u64(arg)
     var srv = srv_new_fd(fd)
     srv_text(srv, "GET", "/net", "net-ok")
@@ -53,7 +53,7 @@ var port1 = 18981
 var srv1 = srv_new(port1)
 var a1 = TArg(srv1.fd)
 var h1 = @alloc(8)
-unsafe:
+[unlock-memory-partial]:
     h1 = tk.task_spawn(@addr(worker), @addr(a1), 8)
 var resp1 = http_get(port1, "/net")
 println(str(resp1.status) + " " + resp1.body)
@@ -65,7 +65,7 @@ var port2 = 18982
 var srv2 = srv_new(port2)
 var a2 = TArg(srv2.fd)
 var h2 = @alloc(8)
-unsafe:
+[unlock-memory-partial]:
     h2 = tk.task_spawn(@addr(worker), @addr(a2), 8)
 var fd = net.net_connect(port2)
 var two = "GET /net HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /net HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"

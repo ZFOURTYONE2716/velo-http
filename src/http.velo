@@ -340,11 +340,11 @@ dfn http_read_byte_to(fd: Int, deadline: Int) -> Int:
     if deadline < 0:
         var holder = slice("xy", 0, 1)
         var n = 0
-        unsafe:
+        [unlock-memory-partial]:
             n = net.net_read(fd, @str_ptr(holder), 1)
         if n <= 0:
             return 0 - 1
-        unsafe:
+        [unlock-memory-partial]:
             return @load_u8(@str_ptr(holder))
     while true:
         var wait = deadline - http_now_ms()
@@ -354,13 +354,13 @@ dfn http_read_byte_to(fd: Int, deadline: Int) -> Int:
             continue
         var holder2 = slice("xy", 0, 1)
         var n2 = 0
-        unsafe:
+        [unlock-memory-partial]:
             n2 = net.net_read_nb(fd, @str_ptr(holder2), 1)
         if n2 == 0 - 2:
             continue
         if n2 <= 0:
             return 0 - 1
-        unsafe:
+        [unlock-memory-partial]:
             return @load_u8(@str_ptr(holder2))
     return 0 - 1
 
@@ -418,7 +418,7 @@ dfn http_read_chunk_to(fd: Int, want: Int, deadline: Int) -> [Int]:
     var buf = @alloc(want)
     var got = 0
     if deadline < 0:
-        unsafe:
+        [unlock-memory-partial]:
             got = net.net_read(fd, buf, want)
     else:
         while got < want:
@@ -428,7 +428,7 @@ dfn http_read_chunk_to(fd: Int, want: Int, deadline: Int) -> [Int]:
             if not http_wait_readable(fd, wait):
                 continue
             var n = 0
-            unsafe:
+            [unlock-memory-partial]:
                 n = net.net_read_nb(fd, @pfrombits(@pbits(buf) + got), want - got)
             if n == 0 - 2:
                 continue
@@ -438,7 +438,7 @@ dfn http_read_chunk_to(fd: Int, want: Int, deadline: Int) -> [Int]:
     if got <= 0:
         @free(buf)
         return out
-    unsafe:
+    [unlock-memory-partial]:
         var base = @pbits(buf)
         var i = 0
         while i < got:
