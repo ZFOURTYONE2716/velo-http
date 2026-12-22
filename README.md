@@ -77,6 +77,17 @@ println(h.http_query_get("/hello?name=velo", "name"))
 - **Limits**: `Limits` carries `maxHead`, `maxBody`, `maxLine`, `timeoutMs`
   (0 disables). `http_read_request_lim` / `http_read_response_lim` take one;
   timeouts poll in short slices and yield, so other tasks keep running.
+- **Buffered reader**: `http_reader_new(fd)` + `http_read_request_r(r, lim)`
+  read a connection through a per-connection buffer (16 KiB by default,
+  `http_reader_new_cap(fd, cap)` to choose): the socket is read in large
+  chunks and the head and body are parsed straight from the buffer, with
+  bytes belonging to the next keep-alive request left in it. Keep one
+  `Reader` per connection and reuse it across requests; `http_reader_pending`
+  reports buffered bytes and `http_reader_free` drops the buffer reference
+  (the arena reclaims it with the task). `srv_serve_conn_until` and
+  `pkg:web` use this path. `http_read_request_lim` remains the unbuffered
+  single-shot reader (it pairs with `http_read_request_head` and the
+  streaming `Body`).
 
 ## pkg:http/server
 
@@ -198,8 +209,9 @@ https.https_serve(s, cert)        // cert: tls.TlsSrvCert
 
 ## Scope
 
-- HTTP/1.1 only; keep-alive is bounded by `Server.keepMax` (no HTTP/2, no
-  pipelining concurrency on one connection).
+- HTTP/1.1 only; keep-alive is bounded by `Server.keepMax` (no HTTP/2;
+  pipelined requests are answered one after another and the buffered reader
+  keeps any extra bytes for the next read).
 - Bodies are framed by `Content-Length` or `Transfer-Encoding: chunked`.
 - Heads are capped at 64 KiB and bodies at 8 MiB by default - configurable,
   and streaming avoids the body cap when you use the `Body` reader.
@@ -213,6 +225,7 @@ Tests are plain Velo programs in `tests/`, run from the package directory:
 
 ```sh
 velocode run tests/smoke.velo
+velocode run tests/reader_smoke.velo   # buffered reader: keep-alive, chunked, timeout, 431
 velocode run tests/server_smoke.velo
 velocode run tests/https_smoke.velo    # needs a local TLS server on 19443
 ```

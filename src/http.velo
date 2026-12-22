@@ -471,6 +471,462 @@ dfn http_read_str(fd: Int, want: Int) -> Str:
 dfn http_read_str_to(fd: Int, want: Int, deadline: Int) -> Str:
     return str_from_bytes(http_read_chunk_to(fd, want, deadline))
 
+// --- buffered reader ---
+//
+// The raw readers above issue one net_read per byte, which is simple but
+// costs a syscall for every byte of a request head. Reader adds a
+// per-connection buffer: bytes are pulled from the socket in large chunks,
+// the head and body are parsed straight out of the buffer, and bytes past
+// the current request stay buffered for the next one on a keep-alive
+// connection.
+//
+//   var r = http_reader_new(fd)
+//   while true:
+//       var req = http_read_request_r(r, lim)
+//       if req.bad == -1:
+//           break
+//       http_send_response(fd, handle(req))
+//
+// The buffer is a managed Str from the current arena, so it is reclaimed
+// with the arena when the connection task ends; http_reader_free drops the
+// reference early.
+
+const HTTP_READ_BUF = 16384
+
+struct Reader:
+    fd: Int
+    // buf[0] is the buffer Str; kept in an array so growth can replace it.
+    buf: [Str]
+    // st = [capacity, start, end]: bytes [start, end) are buffered and
+    // not yet consumed.
+    st: [Int]
+
+// http_blank returns a fresh writable Str of exactly n bytes (all spaces).
+// A Str payload is writable through @str_ptr while its length stays n, the
+// same pattern the raw readers use for their one-byte holders.
+dfn http_blank(n: Int) -> Str:
+    var s = "                                                                "
+    while len(s) < n:
+        s = s + s
+    return slice(s, 0, n)
+
+dfn http_str_off(s: Str, off: Int) -> Ptr:
+    var p = @str_ptr(s)
+    [unlock-memory-partial]:
+        p = @pfrombits(@pbits(p) + off)
+    return p
+
+dfn http_copy_bytes(dst: Str, doff: Int, src: Str, soff: Int, n: Int) -> Unit:
+    if n <= 0:
+        return
+    [unlock-memory-partial]:
+        @memcpy(http_str_off(dst, doff), http_str_off(src, soff), n)
+    return
+
+dfn http_reader_new(fd: Int) -> Reader:
+    return http_reader_new_cap(fd, HTTP_READ_BUF)
+
+dfn http_reader_new_cap(fd: Int, cap: Int) -> Reader:
+    if cap < 64:
+        cap = 64
+    return Reader(fd, make_array(1, http_blank(cap)), [cap, 0, 0])
+
+dfn http_reader_fd(r: Reader) -> Int:
+    return r.fd
+
+// http_reader_pending reports how many already-read bytes are still
+// buffered (for example bytes of a pipelined request).
+dfn http_reader_pending(r: Reader) -> Int:
+    return r.st[2] - r.st[1]
+
+// http_reader_free drops the buffer reference; the arena reclaims the bytes
+// when the task or scope ends.
+dfn http_reader_free(r: Reader) -> Unit:
+    r.buf[0] = ""
+    r.st[1] = 0
+    r.st[2] = 0
+    return
+
+// http_reader_refill reads more bytes into the buffer (keeping unconsumed
+// bytes), returning the count added, 0 when the buffer is full, or -1 on
+// EOF/error/timeout. deadline is absolute ms or -1 to block task-aware.
+dfn http_reader_refill(r: Reader, deadline: Int) -> Int:
+    var st = r.st
+    if st[1] == st[2]:
+        st[1] = 0
+        st[2] = 0
+    var ln = st[2]
+    var cap = st[0]
+    if ln >= cap:
+        return 0
+    var buf = r.buf[0]
+    var want = cap - ln
+    var n = 0
+    if deadline < 0:
+        n = net.net_read(r.fd, http_str_off(buf, ln), want)
+    else:
+        while true:
+            var wait = deadline - http_now_ms()
+            if wait <= 0:
+                return 0 - 1
+            if not http_wait_readable(r.fd, wait):
+                if deadline - http_now_ms() <= 0:
+                    return 0 - 1
+                continue
+            n = net.net_read_nb(r.fd, http_str_off(buf, ln), want)
+            if n == 0 - 2:
+                continue
+            break
+    if n <= 0:
+        return 0 - 1
+    st[2] = ln + n
+    return n
+
+// http_reader_compact moves unconsumed bytes to the front of the buffer.
+// @memcpy copies forward, so the overlapping copy with dst < src is safe.
+dfn http_reader_compact(r: Reader) -> Unit:
+    var st = r.st
+    var pos = st[1]
+    var ln = st[2]
+    var n = ln - pos
+    if n > 0:
+        http_copy_bytes(r.buf[0], 0, r.buf[0], pos, n)
+    st[1] = 0
+    st[2] = n
+    return
+
+// http_reader_head finds the end of the request/response head (just past
+// the blank line) in the buffer, refilling as needed. Returns the absolute
+// index just past the head, or -1 clean EOF (nothing buffered), -2 head too
+// large, -3 truncated head.
+dfn http_reader_head(r: Reader, lim: Limits, deadline: Int) -> Int:
+    var st = r.st
+    var maxHead = lim.maxHead
+    if maxHead < 8:
+        maxHead = 8
+    var limit = maxHead + 4
+    while true:
+        var pos = st[1]
+        var ln = st[2]
+        var buf = r.buf[0]
+        var found = 0 - 1
+        var i = pos
+        while i < ln:
+            if buf[i] == 10:
+                if i + 1 < ln:
+                    if buf[i + 1] == 10:
+                        found = i + 2
+                        break
+                    if buf[i + 1] == 13:
+                        if i + 2 < ln:
+                            if buf[i + 2] == 10:
+                                found = i + 3
+                                break
+                        else:
+                            // need one more byte to decide
+                            i = ln
+                            break
+            i = i + 1
+        if found >= 0:
+            if found - pos > limit:
+                return 0 - 2
+            return found
+        if ln - pos >= limit:
+            return 0 - 2
+        if pos == ln:
+            st[1] = 0
+            st[2] = 0
+            pos = 0
+            ln = 0
+        var cap = st[0]
+        if ln >= cap:
+            if pos > 0:
+                http_reader_compact(r)
+                buf = r.buf[0]
+            else:
+                var newcap = cap * 2
+                if newcap > limit:
+                    newcap = limit
+                if newcap <= cap:
+                    return 0 - 2
+                var nb = http_blank(newcap)
+                http_copy_bytes(nb, 0, buf, 0, ln)
+                r.buf[0] = nb
+                st[0] = newcap
+                buf = nb
+        var n = http_reader_refill(r, deadline)
+        if n == 0:
+            return 0 - 2
+        if n < 0:
+            if st[2] == st[1]:
+                return 0 - 1
+            return 0 - 3
+    return 0 - 1
+
+// http_parse_head_buf parses a request head directly out of
+// buf[start, end) (end is just past the final blank line). It is the
+// buffered twin of http_parse_request_head and creates each field string
+// with a single slice of the buffer.
+dfn http_parse_head_buf(buf: Str, start: Int, end: Int) -> Request:
+    var req = Request("", "", "", http_headers_new(), "", 0)
+    // request line
+    var i = start
+    var le = start
+    var nl = 0 - 1
+    while i < end:
+        if buf[i] == 10:
+            nl = i
+            le = i
+            if le > start and buf[le - 1] == 13:
+                le = le - 1
+            break
+        i = i + 1
+    if nl < 0:
+        req.bad = 400
+        return req
+    var sp1 = 0 - 1
+    var sp2 = 0 - 1
+    var k = start
+    while k < le:
+        if buf[k] == 32:
+            if sp1 < 0:
+                sp1 = k
+            elif sp2 < 0:
+                sp2 = k
+                break
+        k = k + 1
+    if sp1 <= start or sp2 < 0:
+        req.bad = 400
+        return req
+    if le - (sp2 + 1) < 5:
+        req.bad = 400
+        return req
+    if buf[sp2 + 1] != 72 or buf[sp2 + 2] != 84 or buf[sp2 + 3] != 84 or buf[sp2 + 4] != 80 or buf[sp2 + 5] != 47:
+        req.bad = 400
+        return req
+    req.method = slice(buf, start, sp1)
+    req.target = slice(buf, sp1 + 1, sp2)
+    req.version = slice(buf, sp2 + 1, le)
+    // headers
+    var pos = nl + 1
+    while pos < end:
+        var ls = pos
+        var j = pos
+        var lend = pos
+        var hnl = 0 - 1
+        while j < end:
+            if buf[j] == 10:
+                hnl = j
+                lend = j
+                if lend > ls and buf[lend - 1] == 13:
+                    lend = lend - 1
+                break
+            j = j + 1
+        if hnl < 0:
+            req.bad = 400
+            return req
+        if lend == ls:
+            return req
+        var c = ls
+        while c < lend and buf[c] != 58:
+            c = c + 1
+        if c <= ls or c >= lend:
+            req.bad = 400
+            return req
+        var na = ls
+        var nb = c
+        while na < nb and (buf[na] == 32 or buf[na] == 9):
+            na = na + 1
+        while nb > na and (buf[nb - 1] == 32 or buf[nb - 1] == 9):
+            nb = nb - 1
+        var va = c + 1
+        var vb = lend
+        while va < vb and (buf[va] == 32 or buf[va] == 9):
+            va = va + 1
+        while vb > va and (buf[vb - 1] == 32 or buf[vb - 1] == 9):
+            vb = vb - 1
+        http_header_add(req.headers, slice(buf, na, nb), slice(buf, va, vb))
+        pos = hnl + 1
+    req.bad = 400
+    return req
+
+// http_reader_read_into reads up to want bytes from the socket directly
+// into s at offset off. With lim.timeoutMs > 0 it waits for readability up
+// to deadline; with 0 it blocks task-aware.
+dfn http_reader_read_into(r: Reader, s: Str, off: Int, want: Int, lim: Limits, deadline: Int) -> Int:
+    if lim.timeoutMs <= 0:
+        return net.net_read(r.fd, http_str_off(s, off), want)
+    while true:
+        var wait = deadline - http_now_ms()
+        if wait <= 0:
+            return 0 - 1
+        if not http_wait_readable(r.fd, wait):
+            if deadline - http_now_ms() <= 0:
+                return 0 - 1
+            continue
+        var n = net.net_read_nb(r.fd, http_str_off(s, off), want)
+        if n == 0 - 2:
+            continue
+        return n
+    return 0 - 1
+
+// http_reader_read_n returns up to n bytes (fewer on EOF/timeout) from the
+// buffer, refilling from the socket as needed.
+dfn http_reader_read_n(r: Reader, n: Int, lim: Limits, deadline0: Int) -> Str:
+    if n <= 0:
+        return ""
+    var st = r.st
+    var buf = r.buf[0]
+    var pos = st[1]
+    var ln = st[2]
+    var have = ln - pos
+    if have >= n:
+        var s = slice(buf, pos, pos + n)
+        st[1] = pos + n
+        return s
+    // Slow path: part (or all) of the body is still in the socket. Copy the
+    // buffered prefix into a fresh n-byte string and read the rest straight
+    // into it, so the body is built with one allocation and one copy.
+    var out = http_blank(n)
+    var got = 0
+    if have > 0:
+        http_copy_bytes(out, 0, buf, pos, have)
+        got = have
+    st[1] = ln
+    var dl = deadline0
+    while got < n:
+        var m = http_reader_read_into(r, out, got, n - got, lim, dl)
+        if m <= 0:
+            break
+        got = got + m
+        if lim.timeoutMs > 0:
+            dl = http_now_ms() + lim.timeoutMs
+    st[1] = st[2]
+    if got == n:
+        return out
+    return slice(out, 0, got)
+
+// http_reader_byte reads one byte through the buffer (used for chunked
+// framing lines).
+dfn http_reader_byte(r: Reader, lim: Limits, deadline: Int) -> Int:
+    var st = r.st
+    if st[1] < st[2]:
+        var c = r.buf[0][st[1]]
+        st[1] = st[1] + 1
+        return c
+    st[1] = 0
+    st[2] = 0
+    var dl = deadline
+    if lim.timeoutMs > 0 and dl < 0:
+        dl = http_now_ms() + lim.timeoutMs
+    var n = http_reader_refill(r, dl)
+    if n <= 0:
+        return 0 - 1
+    var c2 = r.buf[0][0]
+    st[1] = 1
+    return c2
+
+dfn http_reader_line(r: Reader, maxLen: Int, lim: Limits, deadline: Int) -> Str:
+    var b: [Int] = make_array(0, 0)
+    while len(b) < maxLen:
+        var c = http_reader_byte(r, lim, deadline)
+        if c < 0:
+            break
+        if c == 10:
+            if len(b) > 0 and b[len(b) - 1] == 13:
+                pop(b)
+            return str_from_bytes(b)
+        push(b, c)
+    return str_from_bytes(b)
+
+// http_reader_chunked decodes a chunked body from the buffered reader.
+dfn http_reader_chunked(r: Reader, lim: Limits, bad: [Int]) -> Str:
+    var out: [Int] = make_array(0, 0)
+    var dl = 0 - 1
+    if lim.timeoutMs > 0:
+        dl = http_now_ms() + lim.timeoutMs
+    while true:
+        var line = http_reader_line(r, 1024, lim, dl)
+        if len(line) == 0:
+            break
+        var semi = http_find(line, 59, 0)
+        var hex = line
+        if semi >= 0:
+            hex = slice(line, 0, semi)
+        var n = http_parse_hex(hex)
+        if n < 0:
+            break
+        if n == 0:
+            while true:
+                var tl = http_reader_line(r, 8192, lim, dl)
+                if len(tl) == 0:
+                    break
+            break
+        if len(out) + n > lim.maxBody:
+            bad[0] = 413
+            return ""
+        var chunk = http_reader_read_n(r, n, lim, dl)
+        if len(chunk) == 0:
+            break
+        var i = 0
+        while i < len(chunk):
+            push(out, chunk[i])
+            i = i + 1
+        http_reader_line(r, 8, lim, dl)
+        if lim.timeoutMs > 0:
+            dl = http_now_ms() + lim.timeoutMs
+    return str_from_bytes(out)
+
+// http_reader_body reads the body framing the headers announce.
+dfn http_reader_body(r: Reader, h: Headers, lim: Limits, bad: [Int]) -> Str:
+    var tev = http_header_get(h, "Transfer-Encoding")
+    if len(tev) > 0:
+        if http_contains(http_lower(tev), "chunked"):
+            return http_reader_chunked(r, lim, bad)
+    var cl = http_header_get(h, "Content-Length")
+    if len(cl) == 0:
+        return ""
+    var n = http_parse_dec(cl)
+    if n <= 0:
+        return ""
+    if n > lim.maxBody:
+        bad[0] = 413
+        return ""
+    var dl = 0 - 1
+    if lim.timeoutMs > 0:
+        dl = http_now_ms() + lim.timeoutMs
+    return http_reader_read_n(r, n, lim, dl)
+
+// http_read_request_r reads one request through a buffered Reader. It has
+// the same contract as http_read_request_lim, but bytes are pulled from the
+// socket in large chunks and bytes belonging to the next pipelined request
+// stay in the reader buffer. Keep one Reader per connection.
+dfn http_read_request_r(r: Reader, lim: Limits) -> Request:
+    var req = Request("", "", "", http_headers_new(), "", 0)
+    var dl = 0 - 1
+    if lim.timeoutMs > 0:
+        dl = http_now_ms() + lim.timeoutMs
+    var end = http_reader_head(r, lim, dl)
+    if end < 0:
+        if end == 0 - 1:
+            req.bad = 0 - 1
+        elif end == 0 - 2:
+            req.bad = 431
+        else:
+            req.bad = 400
+        return req
+    var st = r.st
+    var start = st[1]
+    req = http_parse_head_buf(r.buf[0], start, end)
+    st[1] = end
+    if req.bad != 0:
+        return req
+    var bad = make_array(1, 0)
+    req.body = http_reader_body(r, req.headers, lim, bad)
+    if bad[0] != 0:
+        req.bad = bad[0]
+    return req
+
 // --- streaming body ---
 //
 // Body state lives in st (an array) because a struct's scalar fields do not
@@ -739,20 +1195,44 @@ dfn http_response_type(status: Int, ctype: Str, body: Str) -> Response:
     http_header_add(h, "Content-Type", ctype)
     return Response(status, http_reason(status), h, body)
 
-dfn http_response_text(r: Response) -> Str:
+// http_response_is_chunked reports whether the headers announce a chunked
+// Transfer-Encoding (only then is the value lowercased and scanned).
+dfn http_response_is_chunked(h: Headers) -> Bool:
+    var tev = http_header_get(h, "Transfer-Encoding")
+    if len(tev) == 0:
+        return false
+    return http_contains(http_lower(tev), "chunked")
+
+// http_head_text builds the response head (status line, headers and the
+// blank line) without the body, applying Content-Length and Connection
+// defaults. It inspects the headers in one pass.
+dfn http_head_text(r: Response) -> Str:
     var out = "HTTP/1.1 " + str(r.status) + " " + r.reason + "\r\n"
+    var hasCL = false
+    var hasTE = false
+    var hasConn = false
     var i = 0
     while i < len(r.headers.names):
-        out = out + r.headers.names[i] + ": " + r.headers.values[i] + "\r\n"
+        var nm = r.headers.names[i]
+        out = out + nm + ": " + r.headers.values[i] + "\r\n"
+        if http_eq_ci(nm, "Content-Length"):
+            hasCL = true
+        elif http_eq_ci(nm, "Transfer-Encoding"):
+            hasTE = true
+        elif http_eq_ci(nm, "Connection"):
+            hasConn = true
         i = i + 1
-    if not http_header_has(r.headers, "Content-Length") and not http_header_has(r.headers, "Transfer-Encoding"):
+    if not hasCL and not hasTE:
         out = out + "Content-Length: " + str(len(r.body)) + "\r\n"
-    if not http_header_has(r.headers, "Connection"):
+    if not hasConn:
         out = out + "Connection: close\r\n"
-    var chunked = http_contains(http_lower(http_header_get(r.headers, "Transfer-Encoding")), "chunked")
-    if chunked:
-        return out + "\r\n" + http_chunk_encode(r.body) + "0\r\n\r\n"
-    return out + "\r\n" + r.body
+    return out + "\r\n"
+
+dfn http_response_text(r: Response) -> Str:
+    var head = http_head_text(r)
+    if http_response_is_chunked(r.headers):
+        return head + http_chunk_encode(r.body) + "0\r\n\r\n"
+    return head + r.body
 
 // http_dechunk decodes a chunked transfer body.
 dfn http_dechunk(s: Str) -> Str:
@@ -798,11 +1278,7 @@ dfn http_send_chunk_end(fd: Int) -> Int:
 
 // http_send_head writes a response head without a body (for streaming).
 dfn http_send_head(fd: Int, r: Response) -> Int:
-    var text = http_response_text(r)
-    var head = text
-    var at = http_find_sub(text, "\r\n\r\n", 0)
-    if at >= 0:
-        head = slice(text, 0, at + 4)
+    var head = http_head_text(r)
     return net.net_write_all(fd, @str_ptr(head), len(head))
 
 dfn http_request_text(r: Request) -> Str:
@@ -838,9 +1314,36 @@ dfn http_accept(srv: Int) -> Int:
 dfn http_close(fd: Int) -> Int:
     return net.net_close(fd)
 
+// http_send_response writes the response head and body. Small responses go
+// out in one write; a large body is written straight from its own string so
+// it is never copied into a combined buffer.
 dfn http_send_response(fd: Int, r: Response) -> Int:
-    var text = http_response_text(r)
-    return net.net_write_all(fd, @str_ptr(text), len(text))
+    var head = http_head_text(r)
+    if http_response_is_chunked(r.headers):
+        var cb = http_chunk_encode(r.body) + "0\r\n\r\n"
+        if len(cb) <= 1024:
+            var t = head + cb
+            return net.net_write_all(fd, @str_ptr(t), len(t))
+        var n0 = net.net_write_all(fd, @str_ptr(head), len(head))
+        if n0 < 0:
+            return n0
+        var n1 = net.net_write_all(fd, @str_ptr(cb), len(cb))
+        if n1 < 0:
+            return n1
+        return n0 + n1
+    var bl = len(r.body)
+    if bl == 0:
+        return net.net_write_all(fd, @str_ptr(head), len(head))
+    if bl <= 512:
+        var text = head + r.body
+        return net.net_write_all(fd, @str_ptr(text), len(text))
+    var n = net.net_write_all(fd, @str_ptr(head), len(head))
+    if n < 0:
+        return n
+    var b = net.net_write_all(fd, @str_ptr(r.body), bl)
+    if b < 0:
+        return b
+    return n + b
 
 // http_exchange connects to 127.0.0.1:port, sends req, and reads one response.
 dfn http_exchange(port: Int, req: Request) -> Response:

@@ -210,8 +210,9 @@ dfn srv_serve_conn(s: Server, conn: Int) -> Int:
 dfn srv_serve_conn_until(s: Server, conn: Int, stop: Ptr) -> Int:
     var served = 0
     var open = 1
+    var rdr = http_reader_new(conn)
     while open == 1 and served < s.keepMax:
-        var req = http_read_request_lim(conn, s.lim)
+        var req = http_read_request_r(rdr, s.lim)
         if req.bad == 0 - 1:
             open = 0
         else:
