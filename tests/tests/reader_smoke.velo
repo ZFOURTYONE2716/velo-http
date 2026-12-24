@@ -1,0 +1,103 @@
+// Buffered reader smoke: keep-alive requests from one Reader (pipelined
+// second request, body split across reads, chunked body), malformed head,
+// clean EOF, idle timeout, and an oversized head (431).
+import "../src/http.velo"
+import "std:task" as tk
+import "std:net" as net
+
+struct TArg:
+    fd: Int
+
+dfn worker(arg: Ptr) -> Unit:
+    var fd = 0
+    [unlock-memory-partial]:
+        fd = @load_u64(arg)
+
+    // connection 1: keep-alive, four requests through one Reader
+    var conn = http_accept(fd)
+    var lim = Limits(4096, 4096, 4096, 0)
+    var r = http_reader_new(conn)
+    var i = 0
+    while i < 4:
+        var req = http_read_request_r(r, lim)
+        if req.bad != 0:
+            http_send_response(conn, http_response(400, "bad " + str(req.bad)))
+        else:
+            http_send_response(conn, http_response(200, req.method + " " + req.target + " " + req.body))
+        i = i + 1
+    var eof = http_read_request_r(r, lim)
+    println("eof bad=" + str(eof.bad) + " pending=" + str(http_reader_pending(r)))
+    http_close(conn)
+
+    // connection 2: idle peer hits the idle timeout and reads as close (-1)
+    var c2 = http_accept(fd)
+    var lim2 = Limits(4096, 4096, 4096, 150)
+    var r2 = http_reader_new(c2)
+    var t0 = @time_ns()
+    var req2 = http_read_request_r(r2, lim2)
+    var dt = (@time_ns() - t0) / 1000000
+    println("timeout bad=" + str(req2.bad) + " fast=" + str(dt < 3000))
+    http_close(c2)
+
+    // connection 3: head over maxHead is rejected with 431
+    var c3 = http_accept(fd)
+    var lim3 = Limits(64, 4096, 4096, 0)
+    var r3 = http_reader_new(c3)
+    var req3 = http_read_request_r(r3, lim3)
+    println("oversize bad=" + str(req3.bad))
+    if req3.bad != 0:
+        http_send_response(c3, http_response(req3.bad, ""))
+    http_close(c3)
+
+    http_close(fd)
+    return
+
+var port = 18995
+var srv = http_listen(port)
+if srv < 0:
+    println("listen failed")
+    exit(1)
+var a = TArg(srv)
+var h = @alloc(8)
+[unlock-memory-partial]:
+    h = tk.task_spawn(@addr(worker), @addr(a), 8)
+
+// connection 1: two pipelined requests in the first write, body of the
+// second split into a later write
+var fd = net.net_connect(port)
+var first = "GET /one HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n"
+net.net_write_all(fd, @str_ptr(first), len(first))
+var r1 = http_read_response(fd)
+println(str(r1.status) + " [" + r1.body + "]")
+net.net_write_all(fd, @str_ptr("abcde"), 5)
+var r2 = http_read_response(fd)
+println(str(r2.status) + " [" + r2.body + "]")
+
+// third: chunked body with an extension, split over two writes
+var part1 = "POST /three HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;e=1\r\n"
+net.net_write_all(fd, @str_ptr(part1), len(part1))
+var r3a = " world\r\n0\r\n\r\n"
+net.net_write_all(fd, @str_ptr(r3a), len(r3a))
+var r3 = http_read_response(fd)
+println(str(r3.status) + " [" + r3.body + "]")
+
+// fourth: malformed header line -> 400
+var badreq = "GET /four HTTP/1.1\r\nHost: x\r\nNoColonHere\r\n\r\n"
+net.net_write_all(fd, @str_ptr(badreq), len(badreq))
+var r4 = http_read_response(fd)
+println(str(r4.status) + " [" + r4.body + "]")
+net.net_close(fd)
+
+// connection 2: connect and stay silent while the server times out
+var c2 = net.net_connect(port)
+
+// connection 3: oversized head
+var c3 = net.net_connect(port)
+var big = "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n"
+net.net_write_all(c3, @str_ptr(big), len(big))
+var r5 = http_read_response(c3)
+println(str(r5.status))
+net.net_close(c3)
+net.net_close(c2)
+
+tk.task_join(h)

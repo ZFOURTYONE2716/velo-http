@@ -1,0 +1,290 @@
+// WebSocket (RFC 6455) server side, pure Velo on top of http.velo.
+//
+// Scope: handshake validation, text/binary messages, fragmentation,
+// ping/pong, close. No extensions (permessage-deflate), no client-side
+// masking helper beyond what tests need, no TLS (a ws:// socket is plain
+// TCP; wss:// needs the TLS work from the roadmap).
+//
+//   var req = http_read_request_head(conn, lim)
+//   var w = ws_accept(conn, req)
+//   if not ws_closed(w):
+//       var msg = ws_recv(w)          // blocks until a full message
+//       ws_send_text(w, "echo " + msg.data)
+//       ws_close(w, 1000, "bye")
+//
+// ws_recv handles control frames itself (answers ping, consumes pong) and
+// returns only text/binary messages, a close message (closed = true), or a
+// closed connection. Fragmented messages are reassembled inside one call.
+
+import "http.velo"
+import "std:net" as net
+import "std:encoding" as enc
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// opcodes
+const WS_CONT = 0
+const WS_TEXT = 1
+const WS_BIN = 2
+const WS_CLOSE = 8
+const WS_PING = 9
+const WS_PONG = 10
+
+struct WsConn:
+    fd: Int
+    // [closed, unused]: mutable state in an array because struct scalars do
+    // not survive a by-value copy.
+    st: [Int]
+
+struct WsMsg:
+    op: Int
+    data: Str
+    closed: Bool
+
+struct WsFrame:
+    op: Int
+    fin: Int
+    data: Str
+
+dfn ws_rotl(x: Int, n: Int) -> Int:
+    return ((x << n) | (x >> (32 - n))) & 4294967295
+
+// ws_sha1 is SHA-1 (RFC 3174), needed only for the handshake accept key.
+// std:hash has SHA-256; WebSocket specifically requires SHA-1.
+dfn ws_sha1(msg: Str) -> Str:
+    var b: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(msg):
+        push(b, msg[i])
+        i = i + 1
+    var ml = len(b) * 8
+    push(b, 128)
+    while len(b) % 64 != 56:
+        push(b, 0)
+    var sh = 7
+    while sh >= 0:
+        push(b, (ml >> (sh * 8)) & 255)
+        sh = sh - 1
+    var h0 = 1732584193
+    var h1 = 4023233417
+    var h2 = 2562383102
+    var h3 = 271733878
+    var h4 = 3285377520
+    var off = 0
+    while off < len(b):
+        var w: [Int] = make_array(80, 0)
+        var wi = 0
+        while wi < 16:
+            w[wi] = (b[off + wi * 4] << 24) | (b[off + wi * 4 + 1] << 16) | (b[off + wi * 4 + 2] << 8) | b[off + wi * 4 + 3]
+            wi = wi + 1
+        while wi < 80:
+            w[wi] = ws_rotl(w[wi - 3] ^ w[wi - 8] ^ w[wi - 14] ^ w[wi - 16], 1)
+            wi = wi + 1
+        var a = h0
+        var bb = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var ri = 0
+        while ri < 80:
+            var ff = 0
+            var kk = 0
+            if ri < 20:
+                ff = (bb & c) | ((bb ^ 4294967295) & d)
+                kk = 1518500249
+            else:
+                if ri < 40:
+                    ff = bb ^ c ^ d
+                    kk = 1859775393
+                else:
+                    if ri < 60:
+                        ff = (bb & c) | (bb & d) | (c & d)
+                        kk = 2400959708
+                    else:
+                        ff = bb ^ c ^ d
+                        kk = 3395469782
+            var t = (ws_rotl(a, 5) + ff + e + kk + w[ri]) & 4294967295
+            e = d
+            d = c
+            c = ws_rotl(bb, 30)
+            bb = a
+            a = t
+            ri = ri + 1
+        h0 = (h0 + a) & 4294967295
+        h1 = (h1 + bb) & 4294967295
+        h2 = (h2 + c) & 4294967295
+        h3 = (h3 + d) & 4294967295
+        h4 = (h4 + e) & 4294967295
+        off = off + 64
+    var words: [Int] = [h0, h1, h2, h3, h4]
+    var out: [Int] = make_array(0, 0)
+    var q = 0
+    while q < 5:
+        var v = words[q]
+        push(out, (v >> 24) & 255)
+        push(out, (v >> 16) & 255)
+        push(out, (v >> 8) & 255)
+        push(out, v & 255)
+        q = q + 1
+    return str_from_bytes(out)
+
+// ws_accept_key is the handshake value: base64(SHA-1(key + GUID)).
+dfn ws_accept_key(key: Str) -> Str:
+    return enc.base64_encode(ws_sha1(key + WS_GUID))
+
+dfn ws_closed(w: WsConn) -> Bool:
+    return w.st[0] != 0
+
+// ws_accept validates the upgrade request and writes the 101 response.
+// On failure it answers with the proper status and returns a closed WsConn.
+dfn ws_accept(fd: Int, req: Request) -> WsConn:
+    var up = http_lower(http_header_get(req.headers, "Upgrade"))
+    var conn = http_lower(http_header_get(req.headers, "Connection"))
+    var key = http_header_get(req.headers, "Sec-WebSocket-Key")
+    var ver = http_header_get(req.headers, "Sec-WebSocket-Version")
+    if up != "websocket" or not http_contains(conn, "upgrade") or len(key) == 0:
+        http_send_response(fd, http_response(400, "websocket upgrade required"))
+        return WsConn(fd, [1, 0])
+    if ver != "13":
+        var rh = http_headers_new()
+        http_header_add(rh, "Sec-WebSocket-Version", "13")
+        http_send_response(fd, Response(426, "Upgrade Required", rh, ""))
+        return WsConn(fd, [1, 0])
+    var resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + ws_accept_key(key) + "\r\n\r\n"
+    net.net_write_all(fd, @str_ptr(resp), len(resp))
+    return WsConn(fd, [0, 0])
+
+dfn ws_be16(fd: Int) -> Int:
+    var a = http_read_byte(fd)
+    var b = http_read_byte(fd)
+    if a < 0 or b < 0:
+        return 0 - 1
+    return a * 256 + b
+
+dfn ws_be64(fd: Int) -> Int:
+    var v = 0
+    var i = 0
+    while i < 8:
+        var c = http_read_byte(fd)
+        if c < 0:
+            return 0 - 1
+        v = v * 256 + c
+        i = i + 1
+    return v
+
+// ws_read_frame reads one frame (client frames must be masked; we unmask).
+dfn ws_read_frame(w: WsConn) -> WsFrame:
+    var b1 = http_read_byte(w.fd)
+    if b1 < 0:
+        w.st[0] = 1
+        return WsFrame(WS_CLOSE, 1, "")
+    var b2 = http_read_byte(w.fd)
+    if b2 < 0:
+        w.st[0] = 1
+        return WsFrame(WS_CLOSE, 1, "")
+    var fin = (b1 >> 7) & 1
+    var op = b1 & 15
+    var masked = (b2 >> 7) & 1
+    var ln = b2 & 127
+    if ln == 126:
+        ln = ws_be16(w.fd)
+    else:
+        if ln == 127:
+            ln = ws_be64(w.fd)
+    if ln < 0 or ln > HTTP_MAX_BODY:
+        w.st[0] = 1
+        return WsFrame(WS_CLOSE, 1, "")
+    var mask = ""
+    if masked == 1:
+        mask = http_read_n(w.fd, 4)
+        if len(mask) != 4:
+            w.st[0] = 1
+            return WsFrame(WS_CLOSE, 1, "")
+    var data = http_read_n(w.fd, ln)
+    if len(data) != ln:
+        w.st[0] = 1
+        return WsFrame(WS_CLOSE, 1, "")
+    if masked == 1:
+        var mb: [Int] = make_array(0, 0)
+        var i = 0
+        while i < ln:
+            push(mb, data[i] ^ mask[i % 4])
+            i = i + 1
+        data = str_from_bytes(mb)
+    return WsFrame(op, fin, data)
+
+// ws_send_frame writes an unmasked server frame (RFC 6455 5.1).
+dfn ws_send_frame(w: WsConn, op: Int, data: Str) -> Bool:
+    if w.st[0] != 0:
+        return false
+    var n = len(data)
+    var h: [Int] = make_array(0, 0)
+    push(h, 128 + op)
+    if n < 126:
+        push(h, n)
+    else:
+        if n < 65536:
+            push(h, 126)
+            push(h, n / 256)
+            push(h, n % 256)
+        else:
+            push(h, 127)
+            var sh = 7
+            while sh >= 0:
+                push(h, (n >> (sh * 8)) & 255)
+                sh = sh - 1
+    var text = str_from_bytes(h) + data
+    var wrot = net.net_write_all(w.fd, @str_ptr(text), len(text))
+    return wrot >= 0
+
+dfn ws_send_text(w: WsConn, s: Str) -> Bool:
+    return ws_send_frame(w, WS_TEXT, s)
+
+dfn ws_send_bin(w: WsConn, s: Str) -> Bool:
+    return ws_send_frame(w, WS_BIN, s)
+
+dfn ws_ping(w: WsConn, s: Str) -> Bool:
+    return ws_send_frame(w, WS_PING, s)
+
+// ws_close sends a close frame with a code and reason, then marks the
+// connection closed.
+dfn ws_close(w: WsConn, code: Int, reason: Str) -> Unit:
+    var payload = str_from_bytes([(code >> 8) & 255, code & 255]) + reason
+    ws_send_frame(w, WS_CLOSE, payload)
+    w.st[0] = 1
+    return
+
+// ws_recv returns the next text/binary message (fragments reassembled),
+// answering ping and ignoring pong. A close frame is echoed and returned
+// with closed = true; a dead connection returns closed = true with op 8.
+dfn ws_recv(w: WsConn) -> WsMsg:
+    while true:
+        var fr = ws_read_frame(w)
+        if w.st[0] != 0:
+            return WsMsg(WS_CLOSE, "", true)
+        if fr.op == WS_CLOSE:
+            ws_send_frame(w, WS_CLOSE, fr.data)
+            w.st[0] = 1
+            return WsMsg(WS_CLOSE, fr.data, true)
+        if fr.op == WS_PING:
+            ws_send_frame(w, WS_PONG, fr.data)
+        if fr.op == WS_TEXT or fr.op == WS_BIN:
+            if fr.fin == 1:
+                return WsMsg(fr.op, fr.data, false)
+            var acc = fr.data
+            var firstOp = fr.op
+            var more = 1
+            while more == 1:
+                var cf = ws_read_frame(w)
+                if w.st[0] != 0 or cf.op != WS_CONT:
+                    w.st[0] = 1
+                    return WsMsg(WS_CLOSE, "", true)
+                acc = acc + cf.data
+                if cf.fin == 1:
+                    more = 0
+            return WsMsg(firstOp, acc, false)
+        if fr.op == WS_CONT:
+            // A continuation with no message in progress is a protocol error.
+            w.st[0] = 1
+            return WsMsg(WS_CLOSE, "", true)
+    return WsMsg(WS_CLOSE, "", true)

@@ -40,7 +40,8 @@ println(h.http_query_get("/hello?name=velo", "name"))
 
 ## Short API names
 
-The main functions now have short names, without the `http_` or `srv_` prefixes; the old names remain available as compatible aliases.
+Fungsi utama sekarang punya nama pendek tanpa prefix `http_` / `srv_`; nama lama
+tetap tersedia sebagai alias kompatibel.
 
 ```velo
 import "pkg:http" as h
@@ -58,8 +59,8 @@ srv.json(s, "GET", "/info", "{\"name\":\"demo\"}")
 srv.run(s)
 ```
 
-The old aliases (`http_get`, `srv_text`, `srv_run`, ...) continue to work for existing code.
-
+Alias lama (`http_get`, `srv_text`, `srv_run`, ...) tetap berfungsi untuk kode
+yang sudah ada.
 ## Modules
 
 | import | contents |

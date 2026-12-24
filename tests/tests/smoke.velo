@@ -1,0 +1,51 @@
+// End-to-end smoke: a server task answers two requests over loopback
+// (one GET, one chunked POST) while the main flow acts as the client.
+import "../src/http.velo"
+import "std:task" as tk
+import "std:thread" as th
+
+struct SrvArg:
+    fd: Int
+    done: Ptr
+    n: Int
+
+dfn server(arg: Ptr) -> Unit:
+    var fd = 0
+    var done = @alloc(8)
+    var n = 0
+    [unlock-memory-partial]:
+        fd = @load_u64(arg)
+        done = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
+        n = @load_u64(@pfrombits(@pbits(arg) + 16))
+    var i = 0
+    while i < n:
+        var conn = http_accept(fd)
+        var req = http_read_request(conn)
+        var body = req.method + " " + http_path(req.target) + " body=" + req.body
+        http_send_response(conn, http_response(200, body))
+        http_close(conn)
+        i = i + 1
+    http_close(fd)
+    [unlock-memory-partial]:
+        @atomic_add(done, 1)
+    return
+
+var port = 18977
+var srv = http_listen(port)
+if srv < 0:
+    println("listen failed")
+    exit(1)
+var done = th.atomic_new(0)
+var job = SrvArg(srv, done, 2)
+var h = @alloc(8)
+[unlock-memory-partial]:
+    h = tk.task_spawn(@addr(server), @addr(job), 24)
+var r1 = http_get(port, "/halo?nama=velo")
+println(str(r1.status) + " " + r1.body)
+println(http_query_get("/halo?nama=velo", "nama"))
+var hdrs = http_headers_new()
+http_header_add(hdrs, "Transfer-Encoding", "chunked")
+var r2 = http_exchange(port, Request("POST", "/echo", "HTTP/1.1", hdrs, "hello chunk", 0))
+println(str(r2.status) + " " + r2.body)
+tk.task_join(h)
+println(str(th.atomic_load(done)))

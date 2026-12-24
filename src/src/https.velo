@@ -1,0 +1,207 @@
+// HTTPS (TLS 1.3) for pkg:http, built on pkg:crypto/tls.
+//
+//   var roots: [Str] = [caDer]          // trusted CA certificates (DER)
+//   var body = https_get("example.com", 443, "/", roots)
+
+// x509 first: visibility is only registered when a module is first loaded.
+import "pkg:crypto/x509"
+import "pkg:crypto/ca_store"
+import "http.velo"
+import "gzip.velo"
+import "server.velo"
+import "dns.velo"
+import "pkg:crypto/tls"
+import "std:net" as net
+import "std:time" as time
+
+// https_get performs GET path over TLS 1.3 to host:port. The certificate
+// chain is verified against `roots` (DER certificates) for `host` at the
+// current time; the response is returned raw, "" on any failure.
+dfn https_get(host: Str, port: Int, path: Str, roots: [Str]) -> Str:
+    return https_get_depth(host, port, path, roots, 0)
+
+// https_get_depth follows up to five redirects and returns the decoded
+// response body (chunked transfer and gzip content are unwrapped).
+dfn https_get_depth(host: Str, port: Int, path: Str, roots: [Str], depth: Int) -> Str:
+    if depth > 5:
+        return ""
+    var ip = dns_lookup(host)
+    if ip < 0:
+        ip = dns_parse_ipv4(host)
+    if ip < 0:
+        return ""
+    var raw = https_get_to(ip, host, port, path, roots)
+    if len(raw) == 0:
+        return ""
+    var at = http_find_sub(raw, "\r\n\r\n", 0)
+    if at < 0:
+        return raw
+    var lines = http_split_lines(slice(raw, 0, at))
+    var h = http_headers_new()
+    http_parse_headers(lines, h)
+    var status = 0
+    if len(lines) > 0:
+        var sp = http_find(lines[0], 32, 0)
+        if sp > 0:
+            var rest = slice(lines[0], sp + 1, len(lines[0]))
+            var sp2 = http_find(rest, 32, 0)
+            if sp2 > 0:
+                rest = slice(rest, 0, sp2)
+            status = http_parse_dec(rest)
+    var body = slice(raw, at + 4, len(raw))
+    if status >= 300 and status < 400:
+        var loc = http_header_get(h, "location")
+        if len(loc) > 0:
+            var nextHost = host
+            var nextPort = port
+            var nextPath = loc
+            if http_starts_with(http_lower(loc), "https://"):
+                var rest2 = slice(loc, 8, len(loc))
+                var sl = http_find(rest2, 47, 0)
+                var hp = rest2
+                nextPath = "/"
+                if sl >= 0:
+                    hp = slice(rest2, 0, sl)
+                    nextPath = slice(rest2, sl, len(rest2))
+                var colon = http_find(hp, 58, 0)
+                nextHost = hp
+                nextPort = 443
+                if colon >= 0:
+                    nextHost = slice(hp, 0, colon)
+                    nextPort = http_parse_dec(slice(hp, colon + 1, len(hp)))
+            return https_get_depth(nextHost, nextPort, nextPath, roots, depth + 1)
+    if http_contains(http_lower(http_header_get(h, "transfer-encoding")), "chunked"):
+        body = http_dechunk(body)
+    if http_contains(http_lower(http_header_get(h, "content-encoding")), "gzip"):
+        body = gzip_decode(body)
+    return body
+
+// https_get_to is https_get with an explicit address (pinning, tests).
+dfn https_get_to(ip: Int, host: Str, port: Int, path: Str, roots: [Str]) -> Str:
+    if len(roots) == 0:
+        roots = ca_roots()
+    var fd = net.net_connect_to(ip, port)
+    if fd < 0:
+        return ""
+    var r = tls_client_handshake(fd, host)
+    if not r.ok:
+        net.net_close(fd)
+        return ""
+    var now = time.epoch_ms() / 1000
+    if not x509_verify_chain(r.chain, roots, host, now):
+        net.net_close(fd)
+        return ""
+    var req = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"
+    var st = tls_app_write(fd, r, req)
+    var resp = ""
+    var guard = 0
+    while guard < 256:
+        var rd = tls_app_read(fd, st)
+        st = rd.next
+        if len(rd.data) > 0:
+            resp = resp + rd.data
+        if rd.closed:
+            guard = 256
+        guard = guard + 1
+    net.net_close(fd)
+    return resp
+
+// --- HTTPS listener ---
+//
+//   var s = srv_new(443)
+//   srv_text(s, "GET", "/hello", "hi")
+//   https_serve(s, cert)
+
+struct HttpsConn:
+    ok: Bool
+    fd: Int
+    state: TlsSrvResult
+    cseq: Int
+    sseq: Int
+    buf: Str
+
+struct HttpsReq:
+    ok: Bool
+    req: Request
+    conn: HttpsConn
+
+dfn https_conn_empty() -> HttpsConn:
+    return HttpsConn(false, 0, tls_srv_fail(0), 0, 0, "")
+
+// https_accept waits for a client and runs the TLS handshake.
+dfn https_accept(listener: Int, cert: TlsSrvCert) -> HttpsConn:
+    var fd = net.net_accept(listener)
+    if fd < 0:
+        return https_conn_empty()
+    var r = tls_server_handshake(fd, cert)
+    return HttpsConn(r.ok, fd, r, 0, 0, "")
+
+// https_read_more appends one record of application data.
+dfn https_read_more(c: HttpsConn) -> HttpsConn:
+    if not c.ok:
+        return c
+    var app = tls_srv_app_read(c.fd, c.state, c.sseq)
+    return HttpsConn(c.ok and not app.closed, c.fd, c.state, c.cseq, app.sseq, c.buf + app.data)
+
+// https_read_request reads one HTTP request over the TLS stream.
+dfn https_read_request(c: HttpsConn, lim: Limits) -> HttpsReq:
+    var cc = c
+    var guard = 0
+    while http_find_sub(cc.buf, "\r\n\r\n", 0) < 0 and guard < 32 and cc.ok:
+        cc = https_read_more(cc)
+        guard = guard + 1
+    var at = http_find_sub(cc.buf, "\r\n\r\n", 0)
+    if at < 0:
+        return HttpsReq(false, Request("", "", "", http_headers_new(), "", 0), cc)
+    var head = slice(cc.buf, 0, at + 4)
+    cc.buf = slice(cc.buf, at + 4, len(cc.buf))
+    var req = http_parse_request_head(head)
+    if req.bad != 0:
+        return HttpsReq(false, req, cc)
+    var want = http_parse_dec(http_header_get(req.headers, "content-length"))
+    if want < 0:
+        want = 0
+    if want > lim.maxBody:
+        req.bad = 413
+        return HttpsReq(false, req, cc)
+    guard = 0
+    while len(cc.buf) < want and guard < 256 and cc.ok:
+        cc = https_read_more(cc)
+        guard = guard + 1
+    if len(cc.buf) < want:
+        return HttpsReq(false, req, cc)
+    req.body = slice(cc.buf, 0, want)
+    cc.buf = slice(cc.buf, want, len(cc.buf))
+    return HttpsReq(true, req, cc)
+
+// https_respond writes one response over the TLS stream.
+dfn https_respond(c: HttpsConn, r: Response) -> HttpsConn:
+    if not c.ok:
+        return c
+    var next = tls_srv_app_write(c.fd, c.state, c.cseq, http_response_text(r))
+    return HttpsConn(c.ok, c.fd, c.state, next, c.sseq, c.buf)
+
+// https_serve_conn serves requests on one connection until close.
+dfn https_serve_conn(s: Server, c: HttpsConn) -> Unit:
+    var cc = c
+    var n = 0
+    while cc.ok and n < s.keepMax:
+        var rr = https_read_request(cc, s.lim)
+        cc = rr.conn
+        if not rr.ok:
+            n = s.keepMax
+        else:
+            var resp = srv_dispatch(s, rr.req)
+            cc = https_respond(cc, resp)
+            n = n + 1
+            if http_eq_ci(http_header_get(rr.req.headers, "connection"), "close"):
+                n = s.keepMax
+    net.net_close(cc.fd)
+    return
+
+// https_serve accepts and serves HTTPS connections forever.
+dfn https_serve(s: Server, cert: TlsSrvCert) -> Unit:
+    while true:
+        var c = https_accept(s.fd, cert)
+        https_serve_conn(s, c)
+    return

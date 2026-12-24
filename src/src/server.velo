@@ -1,0 +1,412 @@
+// Velocode HTTP server helpers on top of http.velo.
+//
+// A "handler" here is data, not a callback: Velo has no closures or function
+// values (only @addr + @call_ptr), so the server keeps a route table and the
+// response for a request is decided by matching it. Dynamic behavior stays
+// possible with the plain loop from http.velo (read_request -> your if/else ->
+// send_response); this module covers what almost every small server needs:
+//
+//   var s = srv_new(8080)
+//   srv_text(s, "GET", "/health", "ok")
+//   srv_json(s, "GET", "/info", "{\"name\":\"demo\"}")
+//   srv_static(s, "/static/", "public")
+//   srv_file(s, "GET", "/", "public/index.html")
+//   srv_redirect(s, "/old", "/new")
+//   srv_run(s)
+//
+// Route kinds: exact text, exact JSON, exact file, directory prefix (static),
+// and redirect. Matching is method-aware: a path that exists only under other
+// methods answers 405 with an Allow header, an unknown path 404, and a
+// malformed request the status the codec recorded. HEAD is dispatched like GET
+// and its body is dropped while Content-Length keeps the real size.
+//
+// Keep-alive: a connection serves up to Server.keepMax requests while the
+// client asks for it (HTTP/1.1 default; HTTP/1.0 only with
+// Connection: keep-alive) and no request said close. keepMax = 1 disables it.
+// Set fields directly on the value before calling srv_run (s.keepMax = 1);
+// a function cannot mutate a scalar field of the caller's struct copy.
+
+import "http.velo"
+import "std:net" as net
+
+const SRV_TEXT = 1
+const SRV_FILE = 2
+const SRV_DIR = 3
+const SRV_REDIRECT = 4
+const SRV_JSON = 5
+
+struct Route:
+    method: Str
+    path: Str
+    kind: Int
+    target: Str
+
+struct Server:
+    fd: Int
+    routes: [Route]
+    keepMax: Int
+    // Per-connection bounds and idle timeout (5000 ms by default; set
+    // s.lim.timeoutMs = 0 to disable).
+    lim: Limits
+
+dfn srv_empty_route() -> Route:
+    return Route("", "", 0, "")
+
+dfn srv_new(port: Int) -> Server:
+    return Server(http_listen(port), make_array(0, srv_empty_route()), 8, Limits(HTTP_MAX_HEAD, HTTP_MAX_BODY, 8192, 5000))
+
+// srv_new_fd wraps an already-listening descriptor (or 0 for dispatch tests).
+dfn srv_new_fd(fd: Int) -> Server:
+    return Server(fd, make_array(0, srv_empty_route()), 8, Limits(HTTP_MAX_HEAD, HTTP_MAX_BODY, 8192, 5000))
+
+dfn srv_route(s: Server, method: Str, path: Str, kind: Int, target: Str) -> Unit:
+    push(s.routes, Route(method, path, kind, target))
+    return
+
+dfn srv_text(s: Server, method: Str, path: Str, body: Str) -> Unit:
+    srv_route(s, method, path, SRV_TEXT, body)
+
+dfn srv_json(s: Server, method: Str, path: Str, body: Str) -> Unit:
+    srv_route(s, method, path, SRV_JSON, body)
+
+dfn srv_file(s: Server, method: Str, path: Str, file: Str) -> Unit:
+    srv_route(s, method, path, SRV_FILE, file)
+
+// srv_static serves everything under prefix from dir (GET).
+dfn srv_static(s: Server, prefix: Str, dir: Str) -> Unit:
+    srv_route(s, "GET", prefix, SRV_DIR, dir)
+
+dfn srv_redirect(s: Server, path: Str, location: Str) -> Unit:
+    srv_route(s, "GET", path, SRV_REDIRECT, location)
+
+dfn srv_resp(status: Int, ctype: Str, body: Str) -> Response:
+    var h = http_headers_new()
+    if len(ctype) > 0:
+        http_header_add(h, "Content-Type", ctype)
+    return Response(status, http_reason(status), h, body)
+
+// File routes go through the codec's conditional/range support, so static
+// files get ETag, 304 and 206 for free.
+dfn srv_file_response(req: Request, path: Str) -> Response:
+    return http_serve_file(req, path)
+
+dfn srv_join(root: Str, rel: Str) -> Str:
+    if len(root) == 0:
+        return rel
+    var last = root[len(root) - 1]
+    if last == 47 or last == 92:
+        return root + rel
+    return root + "/" + rel
+
+// srv_rel is the request remainder after a directory prefix, without a
+// leading separator.
+dfn srv_rel(prefix: Str, path: Str) -> Str:
+    var rel = slice(path, len(prefix), len(path))
+    while len(rel) > 0 and (rel[0] == 47 or rel[0] == 92):
+        rel = slice(rel, 1, len(rel))
+    return rel
+
+// srv_safe_rel rejects traversal and Windows-specific escapes: any ".."
+// segment, a colon (drive letter or NTFS stream), or an absolute prefix.
+dfn srv_safe_rel(rel: Str) -> Bool:
+    if len(rel) > 0:
+        if rel[0] == 47 or rel[0] == 92:
+            return false
+    if http_find(rel, 58, 0) >= 0:
+        return false
+    var start = 0
+    var i = 0
+    while i <= len(rel):
+        if i == len(rel) or rel[i] == 47 or rel[i] == 92:
+            if slice(rel, start, i) == "..":
+                return false
+            start = i + 1
+        i = i + 1
+    return true
+
+dfn srv_dir_response(req: Request, root: Str, prefix: Str, path: Str) -> Response:
+    var rel = srv_rel(prefix, path)
+    if not srv_safe_rel(rel):
+        return http_response(400, "bad path")
+    if len(rel) == 0:
+        rel = "index.html"
+    return srv_file_response(req, srv_join(root, rel))
+
+dfn srv_prefix_ok(prefix: Str, path: Str) -> Bool:
+    if len(path) < len(prefix):
+        return false
+    if slice(path, 0, len(prefix)) != prefix:
+        return false
+    if len(path) == len(prefix):
+        return true
+    if len(prefix) > 0:
+        if prefix[len(prefix) - 1] == 47:
+            return true
+    return path[len(prefix)] == 47
+
+dfn srv_path_match(r: Route, path: Str) -> Bool:
+    if r.kind == SRV_DIR:
+        return srv_prefix_ok(r.path, path)
+    return r.path == path
+
+dfn srv_method_ok(method: Str, m: Str) -> Bool:
+    if method == "*":
+        return true
+    return method == m
+
+dfn srv_has_method(allowed: Str, m: Str) -> Bool:
+    return http_contains(" " + allowed + " ", " " + m + " ")
+
+// srv_dispatch turns a parsed request into a response through the route
+// table. Pure (no socket), so it is also what the tests drive directly.
+dfn srv_dispatch(s: Server, req: Request) -> Response:
+    if req.bad != 0:
+        return http_response(400, "")
+    var path = http_path(req.target)
+    var allowed = ""
+    var i = 0
+    while i < len(s.routes):
+        var r = s.routes[i]
+        if srv_path_match(r, path):
+            if srv_method_ok(r.method, req.method):
+                if r.kind == SRV_TEXT:
+                    return srv_resp(200, "text/plain; charset=utf-8", r.target)
+                if r.kind == SRV_JSON:
+                    return srv_resp(200, "application/json", r.target)
+                if r.kind == SRV_FILE:
+                    return srv_file_response(req, r.target)
+                if r.kind == SRV_DIR:
+                    return srv_dir_response(req, r.target, r.path, path)
+                if r.kind == SRV_REDIRECT:
+                    var rh = http_headers_new()
+                    http_header_add(rh, "Location", r.target)
+                    return Response(302, http_reason(302), rh, "")
+            if not srv_has_method(allowed, r.method):
+                allowed = allowed + " " + r.method
+        i = i + 1
+    if len(allowed) > 0:
+        var resp = http_response(405, "method not allowed")
+        http_header_add(resp.headers, "Allow", http_trim(allowed))
+        return resp
+    return http_response(404, "not found")
+
+dfn srv_wants_keep(req: Request) -> Bool:
+    var c = http_lower(http_header_get(req.headers, "Connection"))
+    if http_contains(c, "close"):
+        return false
+    if req.version == "HTTP/1.0":
+        return http_contains(c, "keep-alive")
+    return true
+
+// srv_serve_conn answers requests on one accepted connection until the peer
+// closes, a request asks for close, or keepMax is reached. Returns how many
+// requests were served.
+dfn srv_serve_conn(s: Server, conn: Int) -> Int:
+    return srv_serve_conn_until(s, conn, srv_stop_new())
+
+// srv_serve_conn_until is srv_serve_conn with a shutdown cell: once it is set,
+// the in-flight request still gets its response but the keep-alive loop ends
+// and the connection closes (graceful shutdown).
+dfn srv_serve_conn_until(s: Server, conn: Int, stop: Ptr) -> Int:
+    var served = 0
+    var open = 1
+    var rdr = http_reader_new(conn)
+    while open == 1 and served < s.keepMax:
+        var req = http_read_request_r(rdr, s.lim)
+        if req.bad == 0 - 1:
+            open = 0
+        else:
+            var resp = srv_dispatch(s, req)
+            if req.method == "HEAD":
+                http_header_set(resp.headers, "Content-Length", str(len(resp.body)))
+                resp.body = ""
+            var keep = srv_wants_keep(req) and served + 1 < s.keepMax and srv_stop_get(stop) == 0
+            if keep:
+                http_header_set(resp.headers, "Connection", "keep-alive")
+            else:
+                http_header_set(resp.headers, "Connection", "close")
+            http_send_response(conn, resp)
+            served = served + 1
+            if not keep:
+                open = 0
+    http_close(conn)
+    return served
+
+// srv_run_once accepts and serves one connection.
+dfn srv_run_once(s: Server) -> Int:
+    var conn = http_accept(s.fd)
+    return srv_serve_conn(s, conn)
+
+dfn srv_run(s: Server) -> Unit:
+    while true:
+        srv_run_once(s)
+    return
+
+// srv_log writes one access-log line to stderr.
+dfn srv_log(req: Request, resp: Response) -> Unit:
+    eprintln(req.method + " " + req.target + " " + str(resp.status))
+    return
+
+// --- shutdown cell ---
+// A shared Int cell in the arena: workers poll it and the owner flips it.
+// Only @atomic_add exists as an intrinsic, so a load is add(0) and a store is
+// add(1) (the cell is a flag, never a counter).
+
+dfn srv_stop_new() -> Ptr:
+    var p = @alloc(8)
+    [unlock-memory-partial]:
+        @store_u64(p, 0)
+    return p
+
+dfn srv_stop_set(p: Ptr) -> Unit:
+    [unlock-memory-partial]:
+        @atomic_add(p, 1)
+    return
+
+dfn srv_stop_get(p: Ptr) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @atomic_add(p, 0)
+    return v
+
+// srv_accept_wait accepts when a connection is pending and otherwise sleeps
+// briefly, so a shutdown cell is noticed without a blocking select. A
+// concurrent select while another task waits on a socket confuses the
+// scheduler on PE (the waiter is never woken), so this polls with
+// net_accept_nb instead. Returns -1 when stop is set.
+dfn srv_accept_wait(fd: Int, stop: Ptr) -> Int:
+    while srv_stop_get(stop) == 0:
+        var c = net.net_accept_nb(fd)
+        if c >= 0:
+            return c
+        @sleep_ms(2)
+    return 0 - 1
+
+// srv_run_until serves connections until stop is set, then closes the
+// listener and returns (graceful shutdown of the accept loop).
+dfn srv_run_until(s: Server, stop: Ptr) -> Unit:
+    var conn = srv_accept_wait(s.fd, stop)
+    while conn >= 0:
+        srv_serve_conn_until(s, conn, stop)
+        conn = srv_accept_wait(s.fd, stop)
+    http_close(s.fd)
+    return
+
+// --- worker pool ---
+// One task per worker, each accepting and serving connections through the
+// caller's handler. The handler is a top-level function `(fd: Int) -> Unit`
+// passed by address; it owns the connection and must close it (it may build
+// its own Server with routes, serve a WebSocket, or anything else).
+//
+// The pool is the concurrent form expressible in Velo today: a task argument
+// is copied into the task arena as flat fields, so a rich Server value (with
+// its route array) cannot cross the boundary - the handler reconstructs what
+// it needs instead of sharing it.
+
+struct PoolArg:
+    fd: Int
+    handler: Ptr
+    stop: Ptr
+
+dfn srv_pool_worker(arg: Ptr) -> Unit:
+    var fd = 0
+    var handler = arg
+    var stop = arg
+    [unlock-memory-partial]:
+        fd = @load_u64(arg)
+        handler = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
+        stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 16)))
+    while srv_stop_get(stop) == 0:
+        var conn = srv_accept_wait(fd, stop)
+        if conn < 0:
+            return
+        [unlock-memory-partial]:
+            @call_ptr(handler, conn)
+    return
+
+// srv_pool runs `workers` tasks and joins them. It returns once stop is set
+// (each worker notices within ~100 ms) or the listener fails.
+dfn srv_pool(s: Server, handler: Ptr, workers: Int, stop: Ptr) -> Unit:
+    // Task handles are Ptr; the element initializer is never stored because
+    // the array starts empty.
+    var hs: [Ptr] = make_array(0, @str_ptr(""))
+    var i = 0
+    while i < workers:
+        var a = PoolArg(s.fd, handler, stop)
+        [unlock-memory-partial]:
+            push(hs, @task_spawn(@addr(srv_pool_worker), @addr(a), 24))
+        i = i + 1
+    i = 0
+    while i < len(hs):
+        [unlock-memory-partial]:
+            @task_join(hs[i])
+        i = i + 1
+    return
+
+// short-name aliases (old srv_* names remain compatible)
+dfn new(port: Int) -> Server:
+    return srv_new(port)
+
+dfn new_fd(fd: Int) -> Server:
+    return srv_new_fd(fd)
+
+dfn text(s: Server, method: Str, path: Str, body: Str) -> Unit:
+    return srv_text(s, method, path, body)
+
+dfn json(s: Server, method: Str, path: Str, body: Str) -> Unit:
+    return srv_json(s, method, path, body)
+
+dfn file(s: Server, method: Str, path: Str, file: Str) -> Unit:
+    return srv_file(s, method, path, file)
+
+dfn static(s: Server, prefix: Str, dir: Str) -> Unit:
+    return srv_static(s, prefix, dir)
+
+dfn redirect(s: Server, path: Str, location: Str) -> Unit:
+    return srv_redirect(s, path, location)
+
+dfn route(s: Server, method: Str, path: Str, kind: Int, target: Str) -> Unit:
+    return srv_route(s, method, path, kind, target)
+
+dfn resp(status: Int, ctype: Str, body: Str) -> Response:
+    return srv_resp(status, ctype, body)
+
+dfn file_response(req: Request, path: Str) -> Response:
+    return srv_file_response(req, path)
+
+dfn join(root: Str, rel: Str) -> Str:
+    return srv_join(root, rel)
+
+dfn dispatch(s: Server, req: Request) -> Response:
+    return srv_dispatch(s, req)
+
+dfn serve_conn(s: Server, conn: Int) -> Int:
+    return srv_serve_conn(s, conn)
+
+dfn serve_conn_until(s: Server, conn: Int, stop: Ptr) -> Int:
+    return srv_serve_conn_until(s, conn, stop)
+
+dfn run(s: Server) -> Unit:
+    return srv_run(s)
+
+dfn run_once(s: Server) -> Int:
+    return srv_run_once(s)
+
+dfn log(req: Request, resp: Response) -> Unit:
+    return srv_log(req, resp)
+
+dfn stop_new() -> Ptr:
+    return srv_stop_new()
+
+dfn stop_set(p: Ptr) -> Unit:
+    return srv_stop_set(p)
+
+dfn stop_get(p: Ptr) -> Int:
+    return srv_stop_get(p)
+
+dfn run_until(s: Server, stop: Ptr) -> Unit:
+    return srv_run_until(s, stop)
+
+dfn pool(s: Server, handler: Ptr, workers: Int, stop: Ptr) -> Unit:
+    return srv_pool(s, handler, workers, stop)
+
