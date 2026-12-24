@@ -1,4 +1,4 @@
-// Velocode HTTP/1.1 (subset) - pure Velo over std:net.
+// Velocodex HTTP/1.1 (subset) - pure Velo over std:net.
 //
 // This module is the base `pkg:http` module; package siblings add higher
 // layers: server.velo (routes/static/keep-alive/worker pool), ws.velo

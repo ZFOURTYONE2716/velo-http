@@ -1,6 +1,6 @@
 # http
 
-HTTP/1.1, WebSocket, DNS and HTTPS for Velocode, in pure Velo over
+HTTP/1.1, WebSocket, DNS and HTTPS for Velocodex, in pure Velo over
 `std:net`. No external dependency beyond `pkg:crypto` for TLS.
 
 ## Installation
@@ -247,8 +247,8 @@ https.https_serve(s, cert)        // cert: tls.TlsSrvCert
 Tests are plain Velo programs in `tests/`, run from the package directory:
 
 ```sh
-velocode run tests/smoke.velo
-velocode run tests/reader_smoke.velo   # buffered reader: keep-alive, chunked, timeout, 431
-velocode run tests/server_smoke.velo
-velocode run tests/https_smoke.velo    # needs a local TLS server on 19443
+velocodex run tests/smoke.velo
+velocodex run tests/reader_smoke.velo   # buffered reader: keep-alive, chunked, timeout, 431
+velocodex run tests/server_smoke.velo
+velocodex run tests/https_smoke.velo    # needs a local TLS server on 19443
 ```

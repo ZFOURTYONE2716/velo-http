@@ -1,4 +1,4 @@
-// Velocode HTTP server helpers on top of http.velo.
+// Velocodex HTTP server helpers on top of http.velo.
 //
 // A "handler" here is data, not a callback: Velo has no closures or function
 // values (only @addr + @call_ptr), so the server keeps a route table and the

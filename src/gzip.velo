@@ -1,4 +1,4 @@
-// Velocode HTTP companion: gzip/deflate decoding (RFC 1952 container,
+// Velocodex HTTP companion: gzip/deflate decoding (RFC 1952 container,
 // RFC 1951 deflate). This is the inflate implementation the compiler's tar
 // reader already carries, ported verbatim with gzb prefixes so the package
 // stays self-contained (no compiler-internal module is imported).
