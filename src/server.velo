@@ -342,3 +342,71 @@ dfn srv_pool(s: Server, handler: Ptr, workers: Int, stop: Ptr) -> Unit:
             @task_join(hs[i])
         i = i + 1
     return
+
+// short-name aliases (old srv_* names remain compatible)
+dfn new(port: Int) -> Server:
+    return srv_new(port)
+
+dfn new_fd(fd: Int) -> Server:
+    return srv_new_fd(fd)
+
+dfn text(s: Server, method: Str, path: Str, body: Str) -> Unit:
+    return srv_text(s, method, path, body)
+
+dfn json(s: Server, method: Str, path: Str, body: Str) -> Unit:
+    return srv_json(s, method, path, body)
+
+dfn file(s: Server, method: Str, path: Str, file: Str) -> Unit:
+    return srv_file(s, method, path, file)
+
+dfn static(s: Server, prefix: Str, dir: Str) -> Unit:
+    return srv_static(s, prefix, dir)
+
+dfn redirect(s: Server, path: Str, location: Str) -> Unit:
+    return srv_redirect(s, path, location)
+
+dfn route(s: Server, method: Str, path: Str, kind: Int, target: Str) -> Unit:
+    return srv_route(s, method, path, kind, target)
+
+dfn resp(status: Int, ctype: Str, body: Str) -> Response:
+    return srv_resp(status, ctype, body)
+
+dfn file_response(req: Request, path: Str) -> Response:
+    return srv_file_response(req, path)
+
+dfn join(root: Str, rel: Str) -> Str:
+    return srv_join(root, rel)
+
+dfn dispatch(s: Server, req: Request) -> Response:
+    return srv_dispatch(s, req)
+
+dfn serve_conn(s: Server, conn: Int) -> Int:
+    return srv_serve_conn(s, conn)
+
+dfn serve_conn_until(s: Server, conn: Int, stop: Ptr) -> Int:
+    return srv_serve_conn_until(s, conn, stop)
+
+dfn run(s: Server) -> Unit:
+    return srv_run(s)
+
+dfn run_once(s: Server) -> Int:
+    return srv_run_once(s)
+
+dfn log(req: Request, resp: Response) -> Unit:
+    return srv_log(req, resp)
+
+dfn stop_new() -> Ptr:
+    return srv_stop_new()
+
+dfn stop_set(p: Ptr) -> Unit:
+    return srv_stop_set(p)
+
+dfn stop_get(p: Ptr) -> Int:
+    return srv_stop_get(p)
+
+dfn run_until(s: Server, stop: Ptr) -> Unit:
+    return srv_run_until(s, stop)
+
+dfn pool(s: Server, handler: Ptr, workers: Int, stop: Ptr) -> Unit:
+    return srv_pool(s, handler, workers, stop)
+

@@ -38,6 +38,29 @@ println(str(r.status) + " " + r.body)
 println(h.http_query_get("/hello?name=velo", "name"))
 ```
 
+## Short API names
+
+Fungsi utama sekarang punya nama pendek tanpa prefix `http_` / `srv_`; nama lama
+tetap tersedia sebagai alias kompatibel.
+
+```velo
+import "pkg:http" as h
+import "pkg:http/server" as srv
+
+let hd = h.headers_new()
+h.header_add(hd, "X-Demo", "1")
+
+let r = h.get(8080, "/hello?name=velo")
+println(str(r.status) + " " + r.body)
+
+let s = srv.new(8080)
+srv.text(s, "GET", "/health", "ok")
+srv.json(s, "GET", "/info", "{\"name\":\"demo\"}")
+srv.run(s)
+```
+
+Alias lama (`http_get`, `srv_text`, `srv_run`, ...) tetap berfungsi untuk kode
+yang sudah ada.
 ## Modules
 
 | import | contents |

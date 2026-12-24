@@ -1,19 +1,27 @@
 // Velocode HTTP/1.1 (subset) - pure Velo over std:net.
 //
-// What this package provides:
-//   * codec     Request/Response values, a Headers list, chunked bodies
-//   * server    listen/accept, read_request, send_response
-//   * client    exchange/get/post (loopback: std:net connects to 127.0.0.1)
+// This module is the base `pkg:http` module; package siblings add higher
+// layers: server.velo (routes/static/keep-alive/worker pool), ws.velo
+// (server-side RFC 6455 WebSocket), dns.velo (hosts/UDP DNS), dan https.velo
+// (TLS 1.3 di atas pkg:crypto).
 //
-// Deliberate limits (v1, all stated honestly):
-//   * HTTP/1.1 only, one request per connection (Connection: close).
-//   * No TLS, no compression, no multipart, no keep-alive, no pipelining.
-//   * WebSocket and HTTP/2 are out of scope.
-//   * The client is loopback-only because std:net has no hostname
-//     resolution or destination address parameter yet; the server is
-//     fully usable for real listening sockets.
-//   * Header and body sizes are bounded (HTTP_MAX_HEAD / HTTP_MAX_BODY) so a
-//     hostile peer cannot grow the arena without limit.
+// What this module provides:
+//   * codec     Request/Response values, Headers, chunked bodies, URL/query,
+//               params, multipart, cookies, conditional/range helpers, dates
+//   * server    listen/accept, read_request (unbuffered + buffered Reader),
+//               send_response/send_head/chunk, streaming Body
+//   * client    exchange/get/post (convenience loopback ke 127.0.0.1)
+//   * gzip      http_decode_body men-decode Content-Encoding: gzip lewat gzip.velo
+//
+// Deliberate limits of this module:
+//   * HTTP/1.1 only; tidak ada HTTP/2 atau pipelining.
+//   * Tidak ada TLS di dalam modul ini (pakai pkg:http/https), tidak ada
+//     kompresi request/encode (decode gzip tersedia).
+//   * http_exchange/http_get/http_post hardwired ke loopback 127.0.0.1;
+//     std:net menyediakan net_connect_to(ipv4, port) untuk alamat eksplisit
+//     dan paket ini menyediakan resolver DNS di pkg:http/dns.
+//   * Header/body sizes dibatasi (HTTP_MAX_HEAD / HTTP_MAX_BODY dan Limits)
+//     agar peer hostile tidak menumbuhkan arena tanpa batas.
 //
 // Tasks: std:net suspends the calling task on would-block, so both the
 // server and the client work from the main flow or from a task.
@@ -1707,3 +1715,179 @@ dfn http_decode_body(h: Headers, body: Str) -> Str:
     if http_contains(ce, "gzip"):
         return gzip_decode(body)
     return body
+
+// short-name aliases (old http_* names remain compatible)
+dfn limits_default() -> Limits:
+    return http_limits_default()
+
+dfn headers_new() -> Headers:
+    return http_headers_new()
+
+dfn headers_len(h: Headers) -> Int:
+    return http_headers_len(h)
+
+dfn header_name(h: Headers, i: Int) -> Str:
+    return http_header_name(h, i)
+
+dfn header_value(h: Headers, i: Int) -> Str:
+    return http_header_value(h, i)
+
+dfn header_get(h: Headers, name: Str) -> Str:
+    return http_header_get(h, name)
+
+dfn header_has(h: Headers, name: Str) -> Bool:
+    return http_header_has(h, name)
+
+dfn header_add(h: Headers, name: Str, value: Str) -> Unit:
+    return http_header_add(h, name, value)
+
+dfn header_set(h: Headers, name: Str, value: Str) -> Unit:
+    return http_header_set(h, name, value)
+
+dfn url_decode(s: Str) -> Str:
+    return http_url_decode(s)
+
+dfn path(target: Str) -> Str:
+    return http_path(target)
+
+dfn query(target: Str) -> Str:
+    return http_query(target)
+
+dfn query_get(target: Str, name: Str) -> Str:
+    return http_query_get(target, name)
+
+dfn listen(port: Int) -> Int:
+    return http_listen(port)
+
+dfn accept(srv: Int) -> Int:
+    return http_accept(srv)
+
+dfn read_request(fd: Int) -> Request:
+    return http_read_request(fd)
+
+dfn read_request_head(fd: Int, lim: Limits) -> Request:
+    return http_read_request_head(fd, lim)
+
+dfn read_request_lim(fd: Int, lim: Limits) -> Request:
+    return http_read_request_lim(fd, lim)
+
+dfn read_request_r(r: Reader, lim: Limits) -> Request:
+    return http_read_request_r(r, lim)
+
+dfn read_response(fd: Int) -> Response:
+    return http_read_response(fd)
+
+dfn read_response_lim(fd: Int, lim: Limits) -> Response:
+    return http_read_response_lim(fd, lim)
+
+dfn send_response(fd: Int, r: Response) -> Int:
+    return http_send_response(fd, r)
+
+dfn close(fd: Int) -> Int:
+    return http_close(fd)
+
+dfn exchange(port: Int, req: Request) -> Response:
+    return http_exchange(port, req)
+
+dfn get(port: Int, target: Str) -> Response:
+    return http_get(port, target)
+
+dfn post(port: Int, target: Str, body: Str) -> Response:
+    return http_post(port, target, body)
+
+dfn request_text(r: Request) -> Str:
+    return http_request_text(r)
+
+dfn response_text(r: Response) -> Str:
+    return http_response_text(r)
+
+dfn response(status: Int, body: Str) -> Response:
+    return http_response(status, body)
+
+dfn response_type(status: Int, ctype: Str, body: Str) -> Response:
+    return http_response_type(status, ctype, body)
+
+dfn head_text(r: Response) -> Str:
+    return http_head_text(r)
+
+dfn body_new(fd: Int, h: Headers) -> Body:
+    return http_body_new(fd, h)
+
+dfn body_new_lim(fd: Int, h: Headers, lim: Limits) -> Body:
+    return http_body_new_lim(fd, h, lim)
+
+dfn body_new_eof(fd: Int, h: Headers) -> Body:
+    return http_body_new_eof(fd, h)
+
+dfn body_read(b: Body, max: Int) -> Str:
+    return http_body_read(b, max)
+
+dfn body_done(b: Body) -> Bool:
+    return http_body_done(b)
+
+dfn dechunk(s: Str) -> Str:
+    return http_dechunk(s)
+
+dfn chunk_encode(s: Str) -> Str:
+    return http_chunk_encode(s)
+
+dfn send_chunk(fd: Int, s: Str) -> Int:
+    return http_send_chunk(fd, s)
+
+dfn send_chunk_end(fd: Int) -> Int:
+    return http_send_chunk_end(fd)
+
+dfn send_head(fd: Int, r: Response) -> Int:
+    return http_send_head(fd, r)
+
+dfn params_parse(s: Str) -> Params:
+    return http_params_parse(s)
+
+dfn params_encode(p: Params) -> Str:
+    return http_params_encode(p)
+
+dfn multipart_parse(ctype: Str, body: Str) -> [Part]:
+    return http_multipart_parse(ctype, body)
+
+dfn multipart_build(parts: [Part], boundary: Str) -> Str:
+    return http_multipart_build(parts, boundary)
+
+dfn part_get(parts: [Part], name: Str) -> Str:
+    return http_part_get(parts, name)
+
+dfn cookie_get(req: Request, name: Str) -> Str:
+    return http_cookie_get(req, name)
+
+dfn cookie_add(resp: Response, name: Str, value: Str, attrs: Str) -> Unit:
+    return http_cookie_add(resp, name, value, attrs)
+
+dfn serve_bytes(req: Request, body: Str, ctype: Str) -> Response:
+    return http_serve_bytes(req, body, ctype)
+
+dfn serve_file(req: Request, path: Str) -> Response:
+    return http_serve_file(req, path)
+
+dfn etag(s: Str) -> Str:
+    return http_etag(s)
+
+dfn date(ms: Int) -> Str:
+    return http_date(ms)
+
+dfn date_now() -> Str:
+    return http_date_now()
+
+dfn decode_body(h: Headers, body: Str) -> Str:
+    return http_decode_body(h, body)
+
+dfn reader_new(fd: Int) -> Reader:
+    return http_reader_new(fd)
+
+dfn reader_new_cap(fd: Int, cap: Int) -> Reader:
+    return http_reader_new_cap(fd, cap)
+
+dfn reader_pending(r: Reader) -> Int:
+    return http_reader_pending(r)
+
+dfn reader_free(r: Reader) -> Unit:
+    return http_reader_free(r)
+
