@@ -4,4 +4,4 @@ version = "0.1.0"
 entry = "src/http.velo"
 
 [dependencies]
-crypto = "github:ZFOURTYONE2716/velo-crypto"
+crypto = "github:velocodex-dev/velo-crypto"

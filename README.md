@@ -8,8 +8,8 @@ HTTP/1.1, WebSocket, DNS and HTTPS for Velocodex, in pure Velo over
 ```toml
 # your project's velo.toml
 [dependencies]
-http = "github:ZFOURTYONE2716/velo-http"
-crypto = "github:ZFOURTYONE2716/velo-crypto"
+http = "github:velocodex-dev/velo-http"
+crypto = "github:velocodex-dev/velo-crypto"
 ```
 
 Import with an alias (`as h`) so names such as `get` do not clash with other
